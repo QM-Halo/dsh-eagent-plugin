@@ -145,7 +145,7 @@ test('a bare tool-name line followed by its JSON arguments still executes', () =
   const text = [
     '已完成分析',
     'mcp__snowluma__qq_send_message',
-    '{"key":"private:3569651423","messages":["这两个参数配合起来，就能灵活适配不同业务的热度变化节奏啦"]}',
+    '{"key":"private:987654321","messages":["这两个参数配合起来，就能灵活适配不同业务的热度变化节奏啦"]}',
     '',
     '内部备忘',
   ].join('\n');
@@ -153,7 +153,7 @@ test('a bare tool-name line followed by its JSON arguments still executes', () =
   const calls = parseLooseToolCall(text, names);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].spec.tool, 'mcp__snowluma__qq_send_message');
-  assert.equal(calls[0].spec.arguments.key, 'private:3569651423');
+  assert.equal(calls[0].spec.arguments.key, 'private:987654321');
   assert.deepEqual(calls[0].spec.arguments.messages, ['这两个参数配合起来，就能灵活适配不同业务的热度变化节奏啦']);
 });
 

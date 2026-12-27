@@ -4329,8 +4329,8 @@ const EXAMPLE_CALLS = [
   ['skill', '{"tool":"skill","arguments":{"name":"qwen-image"}}'],
   ['windows_desktop', '{"tool":"windows_desktop","arguments":{"names":["mcp__windows__Screenshot"]}}'],
   ['present', '{"tool":"present","arguments":{"files":[{"path":"' + DOWNLOADS_KNOWN + '/result.pdf","description":"一份说明"}]}}'],
-  ['qq_send_message', '{"tool":"qq_send_message","arguments":{"key":"private:3569651423","messages":["在呢"]}}'],
-  ['qq_get_context_snapshot', '{"tool":"qq_get_context_snapshot","arguments":{"key":"group:1014753038"}}'],
+  ['qq_send_message', '{"tool":"qq_send_message","arguments":{"key":"private:987654321","messages":["在呢"]}}'],
+  ['qq_get_context_snapshot', '{"tool":"qq_get_context_snapshot","arguments":{"key":"group:123456789"}}'],
 ];
 
 // 报错 → 下一步。顺序有意义：更具体的规则放前面（参数不全优先于泛化的 4xx）。

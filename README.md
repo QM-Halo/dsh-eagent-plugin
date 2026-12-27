@@ -142,6 +142,16 @@ node --test lib/web-context.test.mjs
 
 不同平台的测试覆盖可能略有差异；测试中出现的 API Key 均为明显无效的占位符。
 
+## 常见问题
+
+### 为什么只看到工具调用，看不到思考块？
+
+EAgent 的思考内容会正常写入 DSH 会话；如果界面只剩工具调用，通常是 DSH 的“工作步骤展示”把思考折叠了。请在 **设置 → 通用设置 → 工作步骤展示** 选择 **完全展开**。Windows 桌面版和 Web 端都支持这个设置，重新打开会话后历史思考块也会显示。
+
+### WSL 下网页桥接连不上 Windows 浏览器？
+
+Linux / WSL 版的 `lib/wsl-cdpfwd.cjs` 会先连接 `127.0.0.1:9228`（Windows 侧 localhost 转发），失败后再回退到旧版 WSL 网关 `172.27.32.1:9228`。如果你的 Windows 浏览器 CDP 端口不是 `9228`，可用环境变量 `EAGENT_WSL_CDP_TARGET_HOST` / `EAGENT_WSL_CDP_TARGET_PORT` 覆盖首选目标。
+
 ## 许可与第三方组件
 
 - 本仓库插件源码与文档采用 [MIT License](./LICENSE)。
