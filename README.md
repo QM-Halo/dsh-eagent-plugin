@@ -26,6 +26,12 @@
 
 每个平台目录都是一个可独立部署的 DSH 插件目录，包含 `index.js`、`client.js`、`config.json`、`cordis.patch.yml`、`lib/`、`scripts/`、`locale/`、`docs/` 等文件。平台差异主要体现在 `package.json` 的原生依赖绑定、默认端口、路径与进程管理分支。
 
+## 获取完整运行包
+
+- **Git 仓库**：包含三端完整插件源码、默认配置与测试，适合审查、二次开发。为了避免把大体积依赖和第三方 GPL 二进制混进 MIT 源码仓库，仓库本身不提交 `node_modules/` 与 `opencode2api` 可执行文件。
+- **GitHub Releases**：发布完整运行包。Linux / Windows 包已带上安装好的 `node_modules`、对应的 `opencode2api` 可执行文件及其 GPLv3 许可文件；Android 包按 Termux / dshGo 的部署方式打包源码与默认配置。下载后仍需按下方说明填写自己的 Key、浏览器路径，`bin/opencode2api-config.json` 不会预置真实账号。
+- 发布页：<https://github.com/QM-Halo/dsh-eagent-plugin/releases>
+
 ## 运行要求
 
 - DeepSeek Harness（DSH）及对应的插件部署目录。
