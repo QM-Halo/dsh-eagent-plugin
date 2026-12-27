@@ -29,7 +29,7 @@
 ## 获取完整运行包
 
 - **Git 仓库**：包含三端完整插件源码、默认配置与测试，适合审查、二次开发。为了避免把大体积依赖和第三方 GPL 二进制混进 MIT 源码仓库，仓库本身不提交 `node_modules/` 与 `opencode2api` 可执行文件。
-- **GitHub Releases**：发布完整运行包。Linux / Windows 包已带上安装好的 `node_modules`、对应的 `opencode2api` 可执行文件及其 GPLv3 许可文件；Android 包按 Termux / dshGo 的部署方式打包源码与默认配置。下载后仍需按下方说明填写自己的 Key、浏览器路径，`bin/opencode2api-config.json` 不会预置真实账号。
+- **GitHub Releases**：发布完整运行包。Linux / Windows 包已带上安装好的 `node_modules`、对应的 `opencode2api` 可执行文件及其 GPLv3 许可文件；Android 包按 Termux / dshGo 的部署方式打包源码与默认配置。Release 包附带脱敏的 `bin/opencode2api-config.json`（`zen_keys` / `go_keys` 为空，不含账号或私人数据），下载后填入自己的 Key 即可使用；源码仓库不提交该运行时文件。
 - 发布页：<https://github.com/QM-Halo/dsh-eagent-plugin/releases>
 
 ## 运行要求
