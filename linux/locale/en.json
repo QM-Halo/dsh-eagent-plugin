@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EAgent UI Send Button",
+    "description": "Adds an EAgent send button next to the chat input. Click to enter text and send it to the EAgent web chat box."
+  }
+}

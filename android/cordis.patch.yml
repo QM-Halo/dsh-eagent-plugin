@@ -1,0 +1,18 @@
+# dsh-eagent —— EAgent 网页桥接 + OpenCode 终端 + UI（三合一）
+# bundle patch（安装后由 DSH 自动 apply）：
+#   ① eagent layer：对齐 dsh-comfyui 的 id=comfyui 模式（短 id，不是 bundle id）
+#   ② mcp-eagent-host：MCP client（相对路径，cwd 指向本 bundle 目录，通用可移植）
+# 注：config.opencode 的默认值在 index.js 的 Config 导出里，此处不重复声明。
+- insert:
+    - id: eagent
+      name: 'dsh-eagent'
+    - id: mcp-eagent-host
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: eagent
+        transport: stdio
+        command: node
+        args:
+          - lib/mcp-server.js
+        cwd: .
+        failOnStartupError: true

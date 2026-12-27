@@ -1,0 +1,105 @@
+{
+  "name": "dsh-eagent",
+  "version": "1.1.2-android.156",
+  "private": true,
+  "description": "DSH 插件：EAgent 网页桥接（CDP 控制网页模型）+ OpenCode 终端 + 网页 UI（三合一）",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "!.runtime.json",
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "config.json",
+    "locale/*.json",
+    "icon.svg",
+    "lib/",
+    "scripts/",
+    "node_modules/ws",
+    "node_modules/wreq-js",
+    "node_modules/@wreq-js",
+    ".warp/",
+    "!.warp/seg-used.json",
+    "!.warp/account-cursor.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "EAgent",
+      "en": "EAgent"
+    },
+    "icon": "bolt",
+    "capabilities": [
+      "micro",
+      "overlay",
+      "files"
+    ],
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "eagent",
+          "icon": "bolt",
+          "text": {
+            "zh": "EAgent",
+            "en": "EAgent"
+          },
+          "panel": "eagent-panel"
+        }
+      ],
+      "micro": [
+        {
+          "id": "eagent-diag-feed"
+        }
+      ],
+      "overlays": [
+        {
+          "id": "eagent-diag-subtitle",
+          "channel": "eagent-diag-feed"
+        }
+      ],
+      "panels": [
+        {
+          "id": "eagent-panel",
+          "title": {
+            "zh": "EAgent",
+            "en": "EAgent"
+          },
+          "icon": "bolt",
+          "placement": [
+            "chat.panel",
+            "session.tab"
+          ]
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ws": "^8.22.1",
+    "wreq-js": "^3.3.0",
+    "@wreq-js/binding-linux-x64-gnu": "^3.3.0"
+  }
+}

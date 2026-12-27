@@ -1,0 +1,32 @@
+node_modules/
+.warp/
+*.log
+.runtime.json
+.bridge-*.json
+.bridge-log.txt
+.bridge-matrix.json
+.bridge-probe.json
+.bridge-sessions.json
+.host-bridge.json
+.host-tools.json
+.cdpfwd-debug.log
+.opencode-sessions.json
+_backups/
+*.bak*
+_probe_*
+_test_*
+
+# opencode2api runtime files (binary and local credentials are not bundled)
+**/bin/opencode2api
+**/bin/opencode2api.exe
+**/bin/opencode2api_v*/
+**/bin/opencode2api-config.json
+**/bin/*.availability.json
+**/bin/*.models.*.json
+**/bin/*.rotation.json
+**/bin/*.bak*
+
+# local logs and runtime data
+**/.warp/
+**/account-*.json
+**/opencode-pool.json

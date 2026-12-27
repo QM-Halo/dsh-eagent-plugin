@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EAgent UI 发送按钮",
+    "description": "在聊天输入框旁添加 EAgent 发送按钮，点击后输入内容可发送到 EAgent 网页聊天框。"
+  }
+}
