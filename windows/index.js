@@ -5331,11 +5331,11 @@ function registerBridgeProxy(ctx) {
 }
 
 /**
- * PHONE_PROXY_AUTOSTART_V1：手机出口代理（100.73.16.104:7890）随引擎自启。
+ * PHONE_PROXY_AUTOSTART_V1：手机出口代理（本地 7890 端口）随引擎自启。
  *
  * WSL 里的 DSH superagent 通过它出网；引擎重启后它若不在，远端模型请求会全部超时。
  * 这里只负责拉起，不杀旧进程：手动启动或上一代引擎留下的实例照常复用。
- * Tailscale 还没拿到 100.73.16.104 时脚本会绑定失败退出，常驻心跳会继续补拉。
+ * Tailscale 地址还没就绪时脚本会绑定失败退出，常驻心跳会继续补拉。
  */
 let phoneProxyLastAttempt = 0;
 function ensurePhoneProxy() {
@@ -5357,7 +5357,7 @@ function ensurePhoneProxy() {
     ch.on('error', () => {});
     ch.unref();
     try { console.log(`[eagent] phone-proxy: 启动 pid=${ch.pid}`); } catch { /* ignore */ }
-    try { if (typeof pushLog === 'function') pushLog(`phone-proxy: 出口代理已启动 pid=${ch.pid} (100.73.16.104:7890)`); } catch { /* ignore */ }
+    try { if (typeof pushLog === 'function') pushLog(`phone-proxy: 出口代理已启动 pid=${ch.pid} (127.0.0.1:7890)`); } catch { /* ignore */ }
   } catch (e) {
     try { console.log(`[eagent] phone-proxy: 启动失败 ${String((e && e.message) || e).slice(0, 120)}`); } catch { /* ignore */ }
   }
