@@ -4162,6 +4162,12 @@ function registerWebPanelApi(ctx) {
           available: !!(exits.available),
           accountStats: exits.accountStats || { total: 0, usable: 0 },
         },
+        setupAll: {
+          running: !!setupAllRunning,
+          title: setupAllRunning ? '一键配置（全部组件）中…' : '一键配置（全部组件）',
+          trailing: setupAllRunning ? (setupAllProgress || '…') : (setupAllLast ? setupAllLast.short : '装齐依赖并启动'),
+          tone: setupAllRunning ? 'info' : (setupAllLast ? (setupAllLast.ok ? 'good' : 'warn') : 'info'),
+        },
         oc: snapshotOcPanel(),
         // BACKUP_EXITS_WEB_V1：备用出口 ip 页数据（直连 / 服务器网关 / 静态 socks）
         backup: (() => {
@@ -4240,6 +4246,26 @@ function registerWebPanelApi(ctx) {
               summary: okAll ? '全部正常，可以开始使用' : '有环节不通，点「连接」自动修复',
               tone: okAll ? 'good' : 'warn',
             });
+            return;
+          }
+          if (a === 'setupAll') {
+            if (setupAllRunning) { reply({ toast: '一键配置还在跑，稍等', refresh: true }); return; }
+            if (warpRunning) { reply({ toast: `「${warpAction}」还在跑，稍等`, refresh: true }); return; }
+            setupAllRunning = true;
+            setupAllProgress = '开始…';
+            setupAllLast = null;
+            void (async () => {
+              try {
+                await runAllSetup();
+              } catch (e) {
+                setupAllLast = { at: Date.now(), ok: false, failed: ['总流程'], lines: [], short: '失败：' + String((e && e.message) || e).slice(0, 40) };
+                setupAllNote('异常：' + String((e && e.message) || e).slice(0, 120));
+              } finally {
+                setupAllRunning = false;
+                setupAllProgress = '';
+              }
+            })();
+            reply({ toast: '已开始全部组件一键配置，看这一行进度', refresh: true });
             return;
           }
           if (a === 'warpSetup') {

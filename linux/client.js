@@ -1040,6 +1040,7 @@ window.__ModuleLoader__.load({
 
       const conn = (panel && panel.connection) || { connected: false };
       const p = (panel && panel.panel) || {};
+      const sa = (panel && panel.setupAll) || { running: false, title: '一键配置（全部组件）', trailing: '装齐依赖并启动', tone: 'info' };
       const proxyItems = (p.proxyItems && p.proxyItems.slice(0, 50)) || [];
       const backup = (panel && panel.backup) || { items: [], summary: '', tone: 'muted' };
       const backupItems = (backup.items || []).slice(0, 30);
@@ -1074,6 +1075,10 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', style: ui.btn, disabled: !!busy, onClick: () => act('warpStop') }, '关通道'),
             h('button', { type: 'button', style: ui.btn, disabled: !!busy, onClick: () => act('warpAutoNow') }, '现在补账号'),
             h('button', { type: 'button', style: ui.btn, disabled: !!busy, onClick: () => act('checkDirect') }, '直连自检'),
+          ),
+          h('div', { style: { fontSize: 12, color: toneColor(sa.tone), lineHeight: 1.5 } }, sa.title + '：' + sa.trailing),
+          h('div', { style: ui.row },
+            h('button', { type: 'button', style: ui.btn, disabled: !!busy || !!sa.running, onClick: () => act('setupAll') }, sa.running ? '一键配置（全部组件）中…' : '一键配置（全部组件）'),
           ),
           h('div', { style: { fontSize: 11, opacity: 0.6 } }, '运行中出口：' + (panel && panel.exits ? panel.exits.running : 0) + ' 条'),
         ),
