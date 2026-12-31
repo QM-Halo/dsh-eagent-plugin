@@ -43,6 +43,7 @@ const SESSION_PATH = path.join(PLUGIN_ROOT, '.opencode-sessions.json');
 export const DEFAULT_CLI_MODELS = [
   'opencode/deepseek-v4.1-flash-free',
   'opencode/big-pickle',
+  'opencode/crux-alpha-free',
   'opencode/flint-v1.1-free',
   'opencode/mimo-v2.6-flash-free',
   'opencode/nemotron-3.5-lightning-free',
@@ -135,9 +136,11 @@ async function spawnOpenCode({ bin, model, workspace, prompt, sessionId, signal,
   let failure = '';
   let aborted = false;
 
+  const childEnv = { ...process.env };
+  for (const k of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NODE_USE_ENV_PROXY']) delete childEnv[k];
   const child = spawn(bin, args, {
     cwd: workspace,
-    env: { ...process.env },
+    env: childEnv,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });

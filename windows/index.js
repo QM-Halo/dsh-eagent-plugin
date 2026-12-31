@@ -65,6 +65,7 @@ export const Config = z.object({
     stallMs: z.number().min(15000).max(900000).default(180000),
     retryAttempts: z.number().min(1).max(10).default(3),
     models: z.array(z.string()).default([]),
+    directEgress: z.boolean().default(false),
   }).default({}),
   // TIME_BASED_DISTILL_V1：定时蒸馏间隔（分钟，默认 10，EAgent 设置 UI 可改）
   distillIntervalMinutes: z.number().min(1).max(60).default(10),

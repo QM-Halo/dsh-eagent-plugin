@@ -512,6 +512,7 @@ export class OpenCodeAdapter {
     this.retryAttempts = Number(config.retryAttempts) > 0 ? Number(config.retryAttempts) : 3;
     this.maxPromptChars = Number(config.maxPromptChars) > 0 ? Number(config.maxPromptChars) : DEFAULT_PROMPT_CHARS;
     this.nativeTools = config.nativeTools !== false;
+    this.directEgress = config.directEgress === true;
     this.models = Array.isArray(config.models) && config.models.length ? config.models.map(String) : ['opencode/deepseek-v4.1-flash-free'];
     this.sessions = readSessions();
     this.children = new Set();
@@ -681,6 +682,9 @@ export class OpenCodeAdapter {
 
     // 首次给全量上下文建立会话；后续用 -s 续接同一个 opencode 会话，只送新增消息。
     const childEnv = { ...process.env };
+    if (this.directEgress) {
+      for (const k of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NODE_USE_ENV_PROXY']) delete childEnv[k];
+    }
     if (nativeRuntime) {
       childEnv.OPENCODE_CONFIG_CONTENT = nativeRuntime.configContent;
       childEnv.DSH_OC_TOOLS_FILE = nativeRuntime.toolsFile;
