@@ -1,0 +1,617 @@
+      eagent-pool:
+        displayName: EAgent 账号池
+        api: openai-completions
+        baseURL: http://127.0.0.1:8082/v1
+        apiKeyEnv: EAGENT_POOL_API_KEY
+        models:
+          - id: amazon-ergo-1.0
+            contextWindow: 1048576
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: big-pickle
+            contextWindow: 1000000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: claude-fable-5-1
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: claude-fable-5-2
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: claude-haiku-5-5
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: claude-opus-5-5
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: claude-sonnet-5-5
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: deepseek-v4-pro
+            contextWindow: 1000000
+            maxTokens: 384000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: deepseek-v4.1-flash
+            contextWindow: 1000000
+            maxTokens: 384000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: deepseek-v4.1-flash-free
+            contextWindow: 1048576
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: deepseek-v4.1-flash-ultra-fast
+            contextWindow: 1000000
+            maxTokens: 384000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: flint-v1.1-free
+            contextWindow: 1000000
+            maxTokens: 262144
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: glm-5.3
+            contextWindow: 1000000
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: glm-5.3-flash
+            contextWindow: 1000000
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.3-codex
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.3-codex-spark
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.4-mini
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.4-nano
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.5
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.5-pro
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-5.6-terra
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-6-astra
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-6-luna
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-6.1-sol
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-6.2-astra
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-6.2-sol
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: gpt-6.3-astra
+            contextWindow: 1050000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: grok-4.7
+            contextWindow: 1000000
+            maxTokens: 500000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: grok-build-0.1
+            contextWindow: 1000000
+            maxTokens: 256000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: hy4-flash-free
+            contextWindow: 1048576
+            maxTokens: 65536
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: iceman-free
+            contextWindow: 1000000
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: kimi-k3
+            contextWindow: 1048576
+            maxTokens: 1048576
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: kimi-k3.1-pro
+            contextWindow: 1048576
+            maxTokens: 1048576
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: mimo-v2.6-flash-free
+            contextWindow: 1000000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: minimax-m3
+            contextWindow: 1000000
+            maxTokens: 128000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: muse-ember-1.0
+            contextWindow: 1048576
+            maxTokens: 270000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: muse-ember-1.1-free
+            contextWindow: 1048576
+            maxTokens: 270000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: muse-wonder-1.0
+            contextWindow: 1048576
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: nemotron-3.5-lightning-free
+            contextWindow: 1000000
+            maxTokens: 262144
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: nemotron-3.5-super-vl-free
+            contextWindow: 1048576
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: qwen3.8-flash
+            contextWindow: 1000000
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: qwen3.8-omni-flash
+            contextWindow: 1000000
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: subq-savant-1.4-free
+            contextWindow: 4194304
+            maxTokens: 4194304
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+      opencode-pool:
+        displayName: EAgent 出口 IP 池
+        api: openai-completions
+        baseURL: http://127.0.0.1:8790/v1
+        apiKeyEnv: EAGENT_EXIT_POOL_API_KEY
+        models:
+          - id: deepseek-v4.1-flash-free
+            contextWindow: 1048576
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: mimo-v2.6-flash-free
+            contextWindow: 1000000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: big-pickle
+            contextWindow: 1000000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: flint-40b-free
+            contextWindow: 1000000
+            maxTokens: 65536
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: nemotron-3.5-lightning-free
+            contextWindow: 1000000
+            maxTokens: 262144
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: nemotron-3.5-super-vl-free
+            contextWindow: 1048576
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: iceman-free
+            contextWindow: 1000000
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: hy4-flash-free
+            contextWindow: 1048576
+            maxTokens: 65536
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: subq-savant-1.4-free
+            contextWindow: 4194304
+            maxTokens: 4194304
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: jev-1.13-free
+            contextWindow: 1000000
+            maxTokens: 32000
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: seaglass-alpha-free
+            contextWindow: 1048576
+            maxTokens: 131072
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false
+          - id: tinsel-alpha-free
+            contextWindow: 1048576
+            maxTokens: 524288
+            input:
+              - text
+            reasoningEfforts:
+              off: null
+              high: high
+              max: max
+            compat:
+              supportsDeveloperRole: false

@@ -26,28 +26,30 @@ const SESSION_PATH = path.join(PLUGIN_ROOT, '.opencode-sessions.json');
  * 别再在别处复制一遍 —— 之前 index.js 和这里各存一份，改一处忘一处，
  * 结果两边都还留着三个已经下线的模型。
  *
- * 2026-12 实测（`opencode run -m opencode/<id>` 各发一句「收到」）：
- *   ✓ deepseek-v4.1-flash-free   ✓ big-pickle        ✓ flint-40b-free
+ * 2026-12-30 用 `opencode models` 核对内置 opencode/ provider 的清单：
+ *   ✓ deepseek-v4.1-flash-free   ✓ big-pickle        ✓ flint-v1.1-free
  *   ✓ mimo-v2.6-flash-free       ✓ nemotron-3.5-lightning-free
  *   ✓ nemotron-3.5-super-vl-free ✓ iceman-free      ✓ hy4-flash-free
- *   ✓ subq-savant-1.4-free       ✓ seaglass-alpha-free
- *   ✗ glm-5.3-flash-free / beam-free / nemotron-3-ultra-free  已下线，回 UnknownError
- *   ✗ jev-1.13-free / tinsel-alpha-free                       403 地区受限
+ *   ✓ muse-ember-1.1-free
+ *   ✗ flint-40b-free / seaglass-alpha-free / subq-savant-1.4-free 已不在内置清单
+ *   ✗ glm-5.3-flash-free / beam-free / nemotron-3-ultra-free     已下线，回 UnknownError
+ *   ✗ jev-1.13-free / tinsel-alpha-free                          403 地区受限
  *
+ * OpenCode 终端走内置 opencode provider 的匿名免费额度（按出口 IP 计算），
+ * 不复用账号池的 API Key；额度耗尽时要么等该出口 IP 恢复，要么换出口 IP。
  * jev / tinsel 仍留在 Bridge 的 DEFAULT_BRIDGE_MODELS 里（那边会按出口实测标记），
  * 但 CLI 不支持「探测后剔除」，列进来只会让用户选到一个必然报错的模型，故不列。
  */
 export const DEFAULT_CLI_MODELS = [
   'opencode/deepseek-v4.1-flash-free',
   'opencode/big-pickle',
-  'opencode/flint-40b-free',
+  'opencode/flint-v1.1-free',
   'opencode/mimo-v2.6-flash-free',
   'opencode/nemotron-3.5-lightning-free',
   'opencode/nemotron-3.5-super-vl-free',
   'opencode/iceman-free',
   'opencode/hy4-flash-free',
-  'opencode/subq-savant-1.4-free',
-  'opencode/seaglass-alpha-free',
+  'opencode/muse-ember-1.1-free',
 ];
 
 /** 站点是不是 CLI 型（不是网页/CDP）。 */

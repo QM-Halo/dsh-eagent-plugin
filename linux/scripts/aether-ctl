@@ -1,0 +1,64 @@
+#!/bin/bash
+# Aether 开关：美国出口 (WARP gool + NAT64 US) -> 本地 SOCKS5 127.0.0.1:17951
+# 用法: aether-ctl start|stop|restart|status|log
+set -u
+DIR="${AETHER_DIR:-$HOME/opt/aether}"
+RUN=$DIR/run
+BIN=$DIR/aether
+PIDFILE=$RUN/aether.pid
+LOG=$DIR/aether.log
+PORT=17951
+
+alive() {
+  [ -f "$PIDFILE" ] || return 1
+  local p; p=$(cat "$PIDFILE" 2>/dev/null)
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+start() {
+  if alive; then echo "already running (pid $(cat "$PIDFILE"))"; return 0; fi
+  cd "$RUN" || exit 1
+  nohup setsid "$BIN" --gool --nat64 US --exit-loc US --h2 --fragment --turbo -4 \
+        --bind 127.0.0.1:$PORT --quick-reconnect >>"$LOG" 2>&1 &
+  echo $! > "$PIDFILE"
+  echo "starting (pid $(cat "$PIDFILE")), log: $LOG"
+}
+
+stop() {
+  if alive; then
+    kill "$(cat "$PIDFILE")" 2>/dev/null
+    echo "stopping (pid $(cat "$PIDFILE"))"
+  else
+    echo "not running"
+  fi
+  sleep 1
+  rm -f "$PIDFILE"
+  for p in $(pgrep -x aether 2>/dev/null); do
+    [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$RUN" ] && kill "$p" 2>/dev/null
+  done
+}
+
+status() {
+  if alive; then
+    local trace
+    trace=$(curl -x socks5h://127.0.0.1:$PORT -sS -m 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
+    if [ -n "$trace" ]; then
+      echo "running (pid $(cat "$PIDFILE"))"
+      printf '%s\n' "$trace" | grep -E "^(ip|loc)=" | tr '\n' ' '; echo
+      return 0
+    fi
+    echo "running (pid $(cat "$PIDFILE")) but tunnel unreachable"
+    return 1
+  fi
+  echo "stopped"
+  return 1
+}
+
+case "${1:-status}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; sleep 1; start ;;
+  status) status ;;
+  log) tail -n 20 "$LOG" ;;
+  *) echo "usage: aether-ctl start|stop|restart|status|log"; exit 2 ;;
+esac

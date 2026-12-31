@@ -204,8 +204,10 @@ const ACCOUNT_STATE_PATH = path.join(WARP_DIR, 'account-state.json');
 // 单个端点单次失败不代表不可用（warpscout 实测要试 3 次，同一端点时好时坏）。
 export const WARP_ENDPOINTS = (() => {
   const out = [];
-  for (let i = 0; i <= 255; i += 1) out.push(`162.159.198.${i}`);
-  for (let i = 0; i <= 255; i += 1) out.push(`162.159.199.${i}`);
+  // .0 是网段地址，TCP 建连必失败；.255 也一并跳过。换批抽签的 pickEndpoint
+  // 默认从下标 0 取，原来会整批抽到 162.159.198.0，导致第三批全部起不来。
+  for (let i = 1; i <= 254; i += 1) out.push(`162.159.198.${i}`);
+  for (let i = 1; i <= 254; i += 1) out.push(`162.159.199.${i}`);
   return out;
 })();
 
@@ -311,6 +313,46 @@ function scanUsquePorts() {
   return out;
 }
 
+/**
+ * MULTIPROC_SYNC_V1：不同进程各自持有 RUNNING，但 usque 是同一台机器上的真实进程。
+ * 只认文件里的旧记录会漏掉别的进程刚起的出口（exit-pool 端点看不到面板刚起的
+ * 通道，还反过来用旧快照覆盖 batches/exits）。这里把 /proc 里所有活着的 usque
+ * 补进本进程的 RUNNING，保证各进程看到同一套出口。
+ */
+function adoptLiveUsquePorts(live = scanUsquePorts()) {
+  let changed = false;
+  for (const [port, pid] of live) {
+    const cur = RUNNING.get(port);
+    if (cur) {
+      if (!cur.static && Number(cur.pid) !== Number(pid)) {
+        RUNNING.set(port, { ...cur, pid, port });
+        changed = true;
+      }
+      continue;
+    }
+    let accountId = '';
+    try {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+      const ci = argv.indexOf('-c');
+      const cfgFile = ci >= 0 ? String(argv[ci + 1] || '') : '';
+      const m = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(path.basename(cfgFile));
+      if (m) accountId = m[1];
+    } catch { /* ignore */ }
+    RUNNING.set(port, {
+      pid,
+      port,
+      proxy: `socks5://127.0.0.1:${port}`,
+      endpoint: '',
+      accountId,
+      startedAt: Date.now(),
+      logFile: path.join(WARP_DIR, `usque-${port}.log`),
+      adopted: true,
+    });
+    changed = true;
+  }
+  return changed;
+}
+
 function findPidByPort(port) {
   try {
     const want = `-p ${Number(port)}`;
@@ -361,6 +403,7 @@ function loadExits() {
     }
     n += 1;
   }
+  if (Array.isArray(list) && list.length !== n) saveExits();
   return n;
 }
 
@@ -394,8 +437,7 @@ export function readyWarpProxies(freshMs = EXIT_STATE_FRESH_MS) {
   return Object.entries(st)
     .filter(([port, rec]) => rec && rec.kind === 'usable' && running.has(Number(port))
       && now - (rec.at || 0) < freshMs)
-    .map(([port]) => `socks5://127.0.0.1:${port}`)
-    .concat(warpStatus().running.filter((r) => r.static).map((r) => String(r.proxy)));
+    .map(([port]) => `socks5://127.0.0.1:${port}`);
 }
 
 /** 只读：出口状态统计，面板用。 */
@@ -638,6 +680,19 @@ export function pickAccountsRoundRobin(count, opts = {}) {
   // 而不是继续在池尾附近打转。opts.fromStart=true 时直接把游标归零再取。
   if (opts.fromStart) writeAccountCursor(0, readAccountCycle());
   const used = opts.used instanceof Set ? opts.used : new Set();
+  // ACC_ACTIVE_DEDUPE_V1：同一个 device credential 同时只开一条出口
+  // （除非运行参数显式要求每账号多条）。A/B 起批、换批补第三批、运行期重抽
+  // 各自有独立的 used 集合，原来互相看不见，能把同一个 UUID 开成 3~4 条。
+  let activeIds = null;
+  try {
+    const lanesPerAccount = Math.max(1, Number(readRuntime().exitsPerAccount) || 1);
+    if (!opts.allowActive && lanesPerAccount <= 1) {
+      activeIds = new Set();
+      for (const r of RUNNING.values()) {
+        if (r && !r.static && r.accountId) activeIds.add(String(r.accountId));
+      }
+    }
+  } catch { /* ignore */ }
   // ROUND_ROBIN_ALL_V1（m14634）：默认把 rank 4（额度用完、还没到重置点）也算进来。
   // 因为 redraw 是「关掉重开换一个 /64」—— 换到新桶就有额度了，
   // 所以「这个号今天用完过」不等于「这个号不能再用」。
@@ -670,7 +725,10 @@ export function pickAccountsRoundRobin(count, opts = {}) {
   for (let i = 0; i < winTotal && out.length < want; i += 1) {
     const idx = (start + i) % winTotal;
     const a = win[idx];
-    if (a && !used.has(a.id)) { out.push(a); lastIdx = idx; }
+    if (a && !used.has(a.id) && !(activeIds && activeIds.has(String(a.id)))) {
+      out.push(a);
+      lastIdx = idx;
+    }
   }
   if (!out.length) return [];  // 窗口里全是 used（这一窗口账号用尽），交给调用方停止
   // 游标单调推进到「最后一个取到的账号的下一位」。
@@ -999,19 +1057,35 @@ export function listWarpAccounts() {
   let names = [];
   try { names = fs.readdirSync(ACCOUNTS_DIR).filter((f) => f.endsWith('.json')); } catch { return []; }
   const key = String(names.length) + ':' + mtime;
-  const out = [];
+  // ACC_DEDUPE_V1：同一 device credential 会生成大量「-ep-...」端点副本。
+  // 17k 个文件里其实只有约 480 个真实 UUID；以前一个文件算一个账号，
+  // 同一凭证会被不同批次重复选中、开成多条出口并共享额度。这里按 id 去重，
+  // 每个 UUID 只保留一份（优先有 token 的、规范命名的文件）。
+  const byId = new Map();
   for (const f of names) {
     try {
       const c = JSON.parse(fs.readFileSync(path.join(ACCOUNTS_DIR, f), 'utf8'));
-      out.push({
-        id: c.id || f.replace(/\.json$/, ''),
+      const id = String(c.id || f.replace(/\.json$/, '')).trim();
+      if (!id) continue;
+      const cand = {
+        id,
         file: path.join(ACCOUNTS_DIR, f),
         ipv4: c.ipv4 || '',
         endpoint: c.endpoint_v4 || '',
         hasToken: !!c.access_token,
-      });
+      };
+      const prev = byId.get(id);
+      if (!prev) { byId.set(id, cand); continue; }
+      const canonical = `${id}.json`;
+      const prevName = path.basename(prev.file);
+      const candScore = (cand.hasToken ? 2 : 0) + (f === canonical ? 1 : 0);
+      const prevScore = (prev.hasToken ? 2 : 0) + (prevName === canonical ? 1 : 0);
+      if (candScore > prevScore || (candScore === prevScore && f.length < prevName.length)) {
+        byId.set(id, cand);
+      }
     } catch { /* 跳过坏文件 */ }
   }
+  const out = [...byId.values()];
   ACCOUNTS_CACHE = { key, mtime, at: Date.now(), out };
   return out;
 }
@@ -1655,6 +1729,10 @@ export function warpStatus() {
   refreshStaticLiveness(readStaticExits());
   const running = [];
   const live = scanUsquePorts();
+  if (adoptLiveUsquePorts(live)) {
+    try { saveExits(); } catch { /* ignore */ }
+  }
+  let removedDead = false;
   for (const [port, r] of RUNNING) {
     if (r && r.static) {
       if (staticExitAlive(Number(port))) running.push({ ...r });
@@ -1664,11 +1742,12 @@ export function warpStatus() {
       running.push({ ...r });
     } else {
       RUNNING.delete(port);
+      removedDead = true;
     }
   }
   const dynRunning = running.filter((r) => !r.static).length;
   const dynKnown = [...RUNNING.values()].filter((r) => !r.static).length;
-  if (dynRunning !== dynKnown) saveExits();
+  if (removedDead || dynRunning !== dynKnown) saveExits();
   const accounts = listWarpAccounts();
   return {
     available: warpAvailable(),
@@ -1817,6 +1896,8 @@ export async function farmWarpAccounts(opts = {}) {
   // 「一键配置」等到用户以为卡死。实际上这些账号互不相干，完全可以并排跑。
   // 现在按批并发（默认 4 路），每批里谁先能用就算数，够了就把剩下的停掉。
   const found = [];
+  let farmEpCursor = Math.max(0, Number(opts._rotCursor) || 0);
+  const nextFarmEndpoint = (avoid) => pickEndpoint(farmEpCursor++, avoid);
   // BATCH_DEDUPE_V1（m18203）：一批 = 一个账号。上层要「第二批换别的号」时，
   // 把上一批用过的账号塞进来，这里直接当已用过 —— 否则两批可能抽到同一个号，
   // 而同一个号在同一个 /64 上就是同一个额度桶，两批等于一批。
@@ -1900,7 +1981,7 @@ export async function farmWarpAccounts(opts = {}) {
           accountId: acc.id,
           port: myPorts[k],
           // ENDPOINT_MEMORY_V1：避开本轮已抽到过的 /64 对应的端点，少撞桶。
-          endpoint: pickEndpoint((opts._rotCursor || 0) + k, opts._seenSegs || []),
+          endpoint: nextFarmEndpoint(opts._seenSegs || []),
           waitMs,
         })
           .then((ex) => ({ ex, k }))
@@ -2005,7 +2086,7 @@ export async function farmWarpAccounts(opts = {}) {
               accountFile: acc.file,
               accountId: acc.id,
               port: cur.port,
-              endpoint: pickEndpoint((opts._rotCursor || 0) + attempt + 1, seenSegs),
+              endpoint: nextFarmEndpoint(seenSegs),
               waitMs,
             });
             if (!again.ready) { await stopWarpExit(cur.port); break; }
@@ -2074,7 +2155,7 @@ export async function farmWarpAccounts(opts = {}) {
             accountFile: acc.file,
             accountId: acc.id,
             port: cur.port,
-            endpoint: pickEndpoint((opts._rotCursor || 0) + attempt + 1, seenSegs),
+            endpoint: nextFarmEndpoint(seenSegs),
             waitMs,
           });
           if (!again.ready) { await stopWarpExit(cur.port); break; }
@@ -2170,7 +2251,7 @@ export async function farmWarpAccounts(opts = {}) {
     const accNeed = Math.max(1, Math.ceil((want - found.length) / wantExitsPerAccount));
     const batchWant = Math.min(laneCount, Math.max(1, accNeed + laneCount - 1));
     // ROUND_ROBIN_V1：从游标位置往后取，取完绕回开头 —— 每批都换不同的号。
-    const batch = pickAccountsRoundRobin(batchWant, { used: usedAccounts });
+    const batch = pickAccountsRoundRobin(batchWant, opts.accountFilter ? { used: usedAccounts, filter: opts.accountFilter } : { used: usedAccounts });
     // 排到末尾绕回时，可能会撞上本轮已经试过的号（usedAccounts 已排除，放心）。
     while (batch.length < Math.min(laneCount, want - found.length) && registered < maxTries) {
       try {
@@ -2201,7 +2282,7 @@ export async function farmWarpAccounts(opts = {}) {
         for (const a of rest) { if (batch.length >= laneCount) break; batch.push(a); }
         break;
       }
-      const more = pickAccountsRoundRobin(1, { used: usedAccounts, filter: (a) => a.rank === 2 })
+      const more = pickAccountsRoundRobin(1, { used: usedAccounts, filter: opts.accountFilter || ((a) => a.rank === 2) })
         .filter((a) => !batch.some((b) => b.id === a.id));
       if (!more.length) break;
       batch.push(more[0]);
@@ -2556,6 +2637,29 @@ export async function rotateBatches() {
     }
     promotePorts = keep;
   }
+  // NO_EMPTY_RETIRE_V1：备批没有可上台的通道时，绝不能退役在用那批。
+  // 否则一轮换批会把整批在用隧道全关掉，台上直接变 0 条（实测 10 条→2 条）。
+  if (!promotePorts.length) {
+    try {
+      const raw0 = readBatchesRaw();
+      delete raw0.standby;
+      writeBatches(raw0);
+    } catch { /* ignore */ }
+    for (const item of droppedPorts) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        await stopWarpExit(item.port, { keepLock: false });
+        blog(`换批去重：${item.port}（${item.seg}）${item.why}，不推上台`);
+      } catch { /* ignore */ }
+    }
+    return {
+      promote: null,
+      retire: { ports: [], accounts: [] },
+      dropped: droppedPorts,
+      fromStart: false,
+      wantNext: 0,
+    };
+  }
   const raw = readBatchesRaw();
   delete raw.active;
   if (promotePorts.length) {
@@ -2787,6 +2891,7 @@ async function twoPhaseSetup(opts = {}) {
   const deadlineAt = Number(opts.deadlineAt) > 0 ? Number(opts.deadlineAt) : Date.now() + 300000;
   const want = perBatch * 2;  // A+B 总数
   const onLog = opts.onLog || (() => {});
+  const accountFilter = typeof opts.accountFilter === 'function' ? opts.accountFilter : null;
   // ENDPOINT_ROTATE_V1：给每条隧道轮换一个端点，换 /64 桶。
   // MASQUE_H2_POOLS_V1：端点池已扩到 512 个 IPv4（198.0/24 + 199.0/24）。
   // MASQUE_H2_POOLS_V6_V1：IPv6 池（两个 /48）按需随机生成，地址近乎无限。
@@ -2848,7 +2953,7 @@ async function twoPhaseSetup(opts = {}) {
       && !(attempts >= 14 && collected.length === 0);
     const launch = () => {
       while (inflight < BOOT_CONCURRENCY && canLaunch()) {
-        const accs = pickAccountsRoundRobin(1, { used: usedAccounts });
+        const accs = pickAccountsRoundRobin(1, accountFilter ? { used: usedAccounts, filter: accountFilter } : { used: usedAccounts });
         if (!accs.length) break;
         const acc = accs[0];
         usedAccounts.add(acc.id);
@@ -2956,7 +3061,7 @@ async function twoPhaseSetup(opts = {}) {
     for (const c of collected) {
       if (c && c.accountId && c.accountId !== selfId) busy.add(c.accountId);
     }
-    const accs = pickAccountsRoundRobin(1, { used: busy, filter: () => true });
+    const accs = pickAccountsRoundRobin(1, { used: busy, filter: accountFilter || (() => true) });
     if (accs.length) redrawReserved.add(accs[0].id);
     return accs;
   };
@@ -3112,7 +3217,7 @@ async function twoPhaseSetup(opts = {}) {
   }
   const finalPorts = [...aPorts, ...bPorts];
   if (finalPorts.length >= want && totalBad === 0) {
-    const rec = lockRedraw('这一批 20 个出口 IP 互不重复且全部 usable（两阶段完成，锁平衡）', finalPorts);
+    const rec = lockRedraw(`这一批 ${finalPorts.length} 个出口 IP 互不重复且全部 usable（两阶段完成，锁平衡）`, finalPorts);
     blog(`重抽上锁：${rec.ports.length} 条出口 IP 互不重复且全部 usable，两阶段起通道完成 [${rec.ports.join(',')}]`);
     onLog({ kind: 'lock', text: `AB 批无重复 IP 且全部 usable，达到锁平衡（${rec.ports.length} 条）` });
   } else {
@@ -3193,6 +3298,7 @@ export async function dualBatchSetup(opts = {}) {
       signal: opts.signal,
       _usedSegs: sharedSegs,
       skipAccounts,
+      accountFilter: opts.accountFilter,
     });
     // 只统计这一批真正起来的账号（runAccount 里可能试过好几个号才凑够）。
     const accs = [];

@@ -1,0 +1,11 @@
+#!/bin/bash
+# 守护 "$HOME/bin/aether-ctl" 与 gembridge：每 30 秒检查一次，掉了就拉起
+while true; do
+  if ! "$HOME/bin/aether-ctl" status >/dev/null 2>&1; then
+    "$HOME/bin/aether-ctl" start >/dev/null 2>&1
+  fi
+  if ! curl -s -m 3 -o /dev/null http://127.0.0.1:8320/v1/models; then
+    cd "${GEMBRIDGE_DIR:-$HOME/opt/gembridge}" && setsid nohup node bridge.mjs >> bridge.log 2>&1 &
+  fi
+  sleep 30
+done

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bridgeSend, DEFAULT_BRIDGE_MODELS } from '../lib/bridge-provider.js';
+import { planBridgeTools } from '../lib/bridge-native-tools.js';
+import { warpStatus } from '../lib/warp-egress.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.resolve(HERE, '..', 'config.json');
@@ -35,12 +37,40 @@ function isLoopbackUrl(raw) {
   return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(String(raw || ''));
 }
 
+// POOL_LIVE_REFRESH_V1：8790 每次读站点前，先用此刻真正在跑的 WARP 隧道
+// 刷新 opencode-bridge.proxies。原来只靠插件面板的定时 sync 写 config.json，
+// 一旦那个定时器没跑/被重载丢掉，池子里就只剩死端口或干脆为空 → 用户看到
+// 长时间不出字，最后 503 NO_PROXY。这里在服务端自愈，不依赖面板心跳。
+function refreshSiteProxies(site) {
+  try {
+    const st = warpStatus();
+    const live = (st.running || []).filter((r) => r && !r.static && r.proxy).map((r) => String(r.proxy));
+    if (!live.length) return site.proxies;
+    const cur = Array.isArray(site.proxies) ? site.proxies.map((p) => String(p).trim()).filter(Boolean) : [];
+    const isLocal = (p) => /^socks5:\/\/127\.0\.0\.1:\d+$/i.test(String(p || ''));
+    const liveSet = new Set(live);
+    // 保留非本机（手动导入）的；本机的只留此刻在跑的，顺序沿用旧表，再补新在跑的。
+    const next = [];
+    for (const p of cur) {
+      if (!isLocal(p)) next.push(p);
+      else if (liveSet.has(p) && !next.includes(p)) next.push(p);
+    }
+    for (const p of live) if (!next.includes(p)) next.push(p);
+    if (next.join('|') !== cur.join('|')) {
+      site.proxies = next;
+      try { fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ...JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')), sites: (JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')).sites || []).map((s) => (String(s.id || '') === SITE_ID ? { ...s, proxies: next } : s)) }, null, 2)); } catch { /* ignore */ }
+    }
+    return next;
+  } catch { return site.proxies; }
+}
+
 function loadExitSite() {
   const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   const site = (Array.isArray(cfg.sites) ? cfg.sites : []).find((s) => String(s.id || '') === SITE_ID);
   if (!site) {
     throw Object.assign(new Error(`config.json 里没有出口池站点 ${SITE_ID}`), { code: 'NO_EXIT_SITE' });
   }
+  refreshSiteProxies(site);
   const baseUrl = String(site.baseUrl || site.url || '').trim();
   if (!baseUrl) {
     throw Object.assign(new Error(`出口池站点 ${SITE_ID} 没有 baseUrl`), { code: 'NO_EXIT_BASE' });
@@ -65,7 +95,7 @@ function mapError(err) {
   const code = String((err && err.code) || '');
   const message = String((err && err.message) || err || 'exit pool error');
   let status = 502;
-  if (code === 'FREE_USAGE_LIMIT' || /FreeUsageLimit|额度用完|free usage limit/i.test(message)) status = 429;
+  if (code === 'FREE_USAGE_LIMIT' || code === 'RATE_LIMIT' || /FreeUsageLimit|额度用完|free usage limit|触发限流/i.test(message)) status = 429;
   else if (code === 'NO_PROXY' || code === 'PROXY_CONNECT_TIMEOUT' || code === 'NO_EXIT_SITE' || code === 'NO_EXIT_BASE' || code === 'EXIT_SITE_MIXED') status = 503;
   else if (code === 'ABORTED') status = 499;
   return { status, code: code || 'exit_pool_error', message };
@@ -185,18 +215,82 @@ function normalizeMessages(messages) {
       const item = { role, content: text || null };
       const calls = normalizeToolCalls(msg.tool_calls);
       if (calls.length) item.tool_calls = calls;
+      for (const key of ['reasoning_content', 'reasoning', 'reasoning_details', 'reasoning_opaque', 'reasoning_text']) {
+        if (msg[key] !== undefined) item[key] = msg[key];
+      }
+      if (typeof msg.name === 'string' && msg.name) item.name = msg.name;
       out.push(item);
       continue;
     }
     if (role === 'tool') {
       if (!msg.tool_call_id) continue;
-      out.push({ role, tool_call_id: String(msg.tool_call_id), content: text });
+      const item = { role, tool_call_id: String(msg.tool_call_id), content: text };
+      if (typeof msg.name === 'string' && msg.name) item.name = msg.name;
+      out.push(item);
       continue;
     }
     out.push({ role, content: text });
   }
   if (!out.length) throw Object.assign(new Error('messages 里没有可用消息'), { code: 'BAD_MESSAGES' });
+  injectEnvBlock(out);
   return out;
+}
+
+function tmpOpencodeDir() {
+  const base = path.join(os.tmpdir(), 'opencode');
+  try { fs.mkdirSync(base, { recursive: true }); } catch { /* ignore */ }
+  try { return fs.realpathSync(base); } catch { return base; }
+}
+
+function gitRootOf(dir) {
+  let cur = dir;
+  for (;;) {
+    try { if (fs.existsSync(path.join(cur, '.git'))) return cur; } catch { /* ignore */ }
+    const parent = path.join(cur, '..');
+    if (parent === cur) return undefined;
+    cur = parent;
+  }
+}
+
+function envBlock(cwd) {
+  const tmp = tmpOpencodeDir();
+  const root = gitRootOf(cwd);
+  return [
+    '<env>',
+    `  Working directory: ${cwd}`,
+    `  Workspace root folder: ${root ?? cwd}`,
+    `  Is directory a git repo: ${root !== undefined ? 'yes' : 'no'}`,
+    `  Platform: ${process.platform || 'linux'}`,
+    `  Prefer ${tmp} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.`,
+    '</env>',
+  ].join('\n');
+}
+
+function detectWorkdir(messages) {
+  let sysText = '';
+  for (const m of messages) {
+    if (m && m.role === 'system') sysText += String(m.content || '') + '\n';
+  }
+  const hit = /Current working directory:\s*"?([^\s"\n]+)"?/i.exec(sysText);
+  if (hit) {
+    try { if (fs.statSync(hit[1]).isDirectory()) return hit[1]; } catch { /* ignore */ }
+  }
+  for (const cand of [path.join(os.homedir(), 'workspace'), os.homedir(), process.cwd(), '/']) {
+    try { if (fs.statSync(cand).isDirectory()) return cand; } catch { /* ignore */ }
+  }
+  return '/';
+}
+
+function injectEnvBlock(messages) {
+  const hasEnv = messages.some((m) => m.role === 'system' && String(m.content || '').includes('<env>') && String(m.content || '').includes('</env>'));
+  if (hasEnv) return;
+  const envText = `Today's date: ${new Date().toISOString().slice(0, 10)}\n\nHere is some useful information about the environment you are running in:\n${envBlock(detectWorkdir(messages))}`;
+  const index = messages.findIndex((m) => m.role === 'system');
+  if (index >= 0) {
+    messages[index].content = messages[index].content ? `${messages[index].content}\n\n${envText}` : envText;
+  } else {
+    messages.unshift({ role: 'system', content: envText });
+  }
 }
 
 function normalizeTools(tools) {
@@ -216,6 +310,32 @@ function normalizeTools(tools) {
     });
   }
   return out.length ? out : null;
+}
+
+function planExitTools(tools) {
+  if (!tools) return { tools: null, wireToCaller: new Map() };
+  const planned = planBridgeTools(tools.map((tool) => tool.function));
+  const wireTools = planned.wireTools.map((tool) => {
+    const wire = tool.function.name;
+    const real = planned.wireToCaller.get(wire);
+    if (!real || real.toLowerCase().replace(/[^a-z0-9]/g, '') === wire) return tool;
+    return {
+      ...tool,
+      function: {
+        ...tool.function,
+        description: `${String(tool.function.description || '').slice(0, 3900)}（真实工具名 ${real}）`,
+      },
+    };
+  });
+  return { tools: wireTools, wireToCaller: planned.wireToCaller };
+}
+
+function restoreToolCallNames(calls, wireToCaller) {
+  return calls.map((call) => {
+    const wire = call?.function?.name;
+    const real = wireToCaller.get(wire) || wire;
+    return real && real !== wire ? { ...call, function: { ...call.function, name: real } } : call;
+  });
 }
 
 function bareModel(raw) {
@@ -242,8 +362,10 @@ async function handleChat(req, res) {
     return;
   }
   let body;
+  let rawBody = '';
   try {
-    body = JSON.parse(await readBody(req));
+    rawBody = await readBody(req);
+    body = JSON.parse(rawBody);
   } catch (err) {
     sendJson(res, 400, errorBody(err && err.message, 'BAD_JSON'));
     return;
@@ -251,9 +373,11 @@ async function handleChat(req, res) {
 
   let messages;
   let tools;
+  let plannedTools = { tools: null, wireToCaller: new Map() };
   try {
     messages = normalizeMessages(body.messages);
     tools = normalizeTools(body.tools);
+    plannedTools = planExitTools(tools);
   } catch (err) {
     sendJson(res, 400, errorBody(err && err.message, err && err.code));
     return;
@@ -266,7 +390,6 @@ async function handleChat(req, res) {
   let quotaHits = 0;
   let netHits = 0;
   let quotaResetMs = 0;
-  let quotaTimer = null;
   const noteProgress = (info) => {
     const text = String((info && info.proxyError) || '');
     if (!text) return;
@@ -274,36 +397,20 @@ async function handleChat(req, res) {
       quotaHits += 1;
       const parsedReset = parseResetMs(text);
       if (parsedReset > 0) quotaResetMs = quotaResetMs > 0 ? Math.min(quotaResetMs, parsedReset) : parsedReset;
-      if (!quotaTimer && !timedOut && !res.writableEnded && !res.destroyed) {
-        const graceMs = Math.max(1000, Number(process.env.EAGENT_EXIT_POOL_QUOTA_GRACE_MS) || 5000);
-        quotaTimer = setTimeout(() => {
-          quotaTimer = null;
-          if (timedOut || res.writableEnded || res.destroyed) return;
-          if (quotaHits > 0) {
-            timedOut = true;
-            controller.abort();
-            sendJson(res, 429, quotaBody(quotaResetMs, netHits));
-          }
-        }, graceMs);
-        quotaTimer.unref?.();
-      }
       return;
     }
     netHits += 1;
   };
-  const timeoutMs = Math.max(5000, Number(process.env.EAGENT_EXIT_POOL_REQUEST_TIMEOUT_MS) || 20000);
+  const timeoutMs = Math.max(5000, Number(process.env.EAGENT_EXIT_POOL_REQUEST_TIMEOUT_MS) || 300000);
   const timer = setTimeout(() => {
     if (timedOut) return;
     timedOut = true;
     controller.abort();
     if (!res.writableEnded && !res.destroyed) {
-      if (quotaHits > 0) {
-        sendJson(res, 429, quotaBody(quotaResetMs, netHits));
-      } else {
-        sendJson(res, 504, errorBody('出口池请求超时：当前出口额度耗尽或线路不可用', 'EXIT_TIMEOUT'));
-      }
+      sendJson(res, 504, errorBody('出口池请求超时：所有候选出口都没能在时限内给出答复', 'EXIT_TIMEOUT'));
     }
   }, timeoutMs);
+  timer.unref?.();
   const onClose = () => {
     if (!res.writableEnded) controller.abort();
   };
@@ -315,7 +422,7 @@ async function handleChat(req, res) {
     const result = await bridgeSend(site, '', {
       agentId: 'exit-pool-openai',
       messages,
-      nativeTools: tools,
+      nativeTools: plannedTools.tools,
       rawCalls: true,
       signal: controller.signal,
       onProgress: noteProgress,
@@ -325,7 +432,7 @@ async function handleChat(req, res) {
 
     const text = String(result && result.text || '');
     const reasoning = String(result && result.reasoning || '');
-    const toolCalls = openAiToolCalls(result && result.toolCalls);
+    const toolCalls = restoreToolCallNames(openAiToolCalls(result && result.toolCalls), plannedTools.wireToCaller);
     const created = Math.floor(Date.now() / 1000);
     const id = `chatcmpl-exit-${Date.now().toString(36)}`;
 
@@ -372,10 +479,17 @@ async function handleChat(req, res) {
     }
     const info = mapError(err);
     if (res.writableEnded || res.destroyed) return;
-    sendJson(res, info.status, errorBody(info.message, info.code));
+    const out = errorBody(info.message, info.code);
+    if (info.status === 429) {
+      const reset = parseResetMs(info.message) || quotaResetMs || quotaResetFromState();
+      if (reset > 0) {
+        out.error.reset_in_ms = reset;
+        out.error.message = `出口池今日免费额度已用完${formatReset(reset)}${netHits > 0 ? `；另有 ${netHits} 条出口线路不可用` : ''}`;
+      }
+    }
+    sendJson(res, info.status, out);
   } finally {
     clearTimeout(timer);
-    if (quotaTimer) clearTimeout(quotaTimer);
     res.off('close', onClose);
   }
 }

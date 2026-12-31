@@ -2,8 +2,9 @@
  * OpenCodeAdapter：把本机 opencode CLI 接成 DSH 的一个模型 provider。
  *
  * 和网页端保持一致的地方：
- *   - 默认把 DSH 工具注册成 opencode 原生工具：模型直接发 tool call，DSH 执行后回贴；
- *     只有 nativeTools:false 时才回退到旧的纯文本 ```json 工具协议（parseReply）
+ *   - 默认把 DSH 的全部工具收进单一网关工具 dshtool（工具清单放提示词），避免免费通道
+ *     因大量带下划线/复杂 schema 的工具声明报假额度错误；只有 nativeTools:false 时
+ *     才回退到旧的纯文本 ```json 工具协议（parseReply）
  *   - 同一个流式事件契约（block-start / text-delta / block-end / usage / finish）
  *   - 辅助调用（compaction 等 purpose 非空）当真请求跑，不拒绝
  *   - 工具清单按 DSH 实际给的 tools 渲染，示例里用真实工具名（不能用写死的 bash，
@@ -204,12 +205,12 @@ function blocksOf(message) {
 }
 
 /** 一条工具签名：ops_bash(command, description?) */
-function toolSignature(tool) {
+function toolSignature(tool, maxProps = 8) {
   const schema = tool?.parameters ?? tool?.inputSchema ?? {};
   const properties = schema && typeof schema === 'object' ? schema.properties : undefined;
   if (!properties || typeof properties !== 'object') return '';
   const required = Array.isArray(schema.required) ? schema.required.map(String) : [];
-  const names = Object.keys(properties).slice(0, 8).map((key) => (required.includes(key) ? key : `${key}?`));
+  const names = Object.keys(properties).slice(0, maxProps).map((key) => (required.includes(key) ? key : `${key}?`));
   return names.join(', ');
 }
 
@@ -220,6 +221,32 @@ function renderTools(tools, budget) {
     if (typeof tool?.name !== 'string' || tool.name.length === 0) continue;
     const description = String(tool.description ?? '').replace(/\s+/g, ' ').slice(0, 120);
     const line = `- ${tool.name}(${toolSignature(tool)})：${description}`;
+    if (used + line.length + 1 > budget) break;
+    used += line.length + 1;
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+function renderNativeTools(tools, budget) {
+  const lines = [];
+  let used = 0;
+  for (const tool of tools.slice(0, MAX_TOOLS_LISTED)) {
+    if (typeof tool?.name !== 'string' || tool.name.length === 0) continue;
+    const description = String(tool.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 600);
+    const signature = toolSignature(tool, 12);
+    const schema = tool?.parameters ?? tool?.inputSchema ?? {};
+    const compact = JSON.stringify(schema);
+    const accessor = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tool.name)
+      ? `tools.${tool.name}`
+      : `tools[${JSON.stringify(tool.name)}]`;
+    let line = `- ${accessor}${signature ? `(${signature})` : ''}：${description}`;
+    if (compact && compact !== '{"type":"object","properties":{}}') {
+      const room = Math.min(1600, Math.max(0, budget - used - line.length - 30));
+      if (room > 80) {
+        line += `\n  参数: ${compact.slice(0, room)}${compact.length > room ? '…' : ''}`;
+      }
+    }
     if (used + line.length + 1 > budget) break;
     used += line.length + 1;
     lines.push(line);
@@ -241,6 +268,16 @@ function resolveToolName(name, tools) {
   return suffix || wanted;
 }
 
+function isSubstantiveUserText(text) {
+  const value = String(text || '').trim();
+  if (!value) return false;
+  if (/^<system-reminder>/i.test(value)) return false;
+  if (/^\[dsh-memory\]/i.test(value)) return false;
+  if (/^Current runtime context/i.test(value)) return false;
+  if (/^(继续|接着|继续吧|继续做|继续执行|go on|continue)[。.!！\s]*$/i.test(value)) return false;
+  return true;
+}
+
 function buildOpencodePrompt({ system, messages, tools, maxChars, native = false }) {
   const list = Array.isArray(messages) ? messages : [];
   const toolList = Array.isArray(tools) ? tools : [];
@@ -258,25 +295,45 @@ function buildOpencodePrompt({ system, messages, tools, maxChars, native = false
     if (list[index]?.role === 'user' && blocksOf(list[index]).trim().length > 0) { lastUserIndex = index; break; }
   }
   const lastUserText = lastUserIndex >= 0 ? blocksOf(list[lastUserIndex]) : '';
+  let taskUserIndex = lastUserIndex;
+  let taskText = lastUserText;
+  if (lastUserIndex >= 0 && !isSubstantiveUserText(lastUserText)) {
+    for (let index = lastUserIndex - 1; index >= 0; index -= 1) {
+      if (list[index]?.role !== 'user') continue;
+      const candidate = blocksOf(list[index]);
+      if (isSubstantiveUserText(candidate)) {
+        taskUserIndex = index;
+        taskText = candidate;
+        break;
+      }
+    }
+  }
 
   const lastMessage = list.length > 0 ? list[list.length - 1] : undefined;
   let taskBlock;
   let skipTool = false;
+  const taskLabel = taskUserIndex === lastUserIndex ? '【用户当前请求】' : '【任务目标（用户之前的请求）】';
   if (lastMessage?.role === 'tool') {
     const name = toolNames.get(lastMessage.toolCallId) ?? '工具';
     const flag = lastMessage.isError === true ? '工具执行失败' : '工具执行结果';
     skipTool = true;
     taskBlock =
-      `【用户任务】\n${lastUserText}\n\n【刚刚的${flag}（${name}）】\n${blocksOf(lastMessage).slice(0, Math.round(budget * 0.25))}\n\n` +
-      '请根据这个结果继续推进任务：需要更多信息就继续调用工具，任务做完就直接给出最终答复。';
+      `${taskLabel}\n${taskText}\n\n【刚刚的${flag}（${name}）】\n${blocksOf(lastMessage).slice(0, Math.round(budget * 0.25))}\n\n` +
+      '这是同一个任务的后续步骤。请直接根据上面的结果继续推进，不要重新分析或重复前面已经完成的步骤；'
+      + '需要更多信息就继续调用工具，任务做完就直接给出最终答复。'
+      + (lastUserText && lastUserText !== taskText ? `\n【用户最新消息】\n${lastUserText}` : '');
   } else {
-    taskBlock = `【用户任务】\n${lastUserText}`;
+    taskBlock = `${taskLabel}\n${taskText}`
+      + (lastUserText && lastUserText !== taskText ? `\n\n【用户最新消息】\n${lastUserText}` : '');
   }
 
   const header = native
-    ? '你在替我执行一个本地任务。需要动手时直接调用 API 提供的工具（名字以 dsh_ 开头），'
-      + '工具会在我的电脑上执行，结果会贴回来。请直接推进任务，不要复述下面这些说明。'
-    : '你在替我执行一个本地任务。我这台电脑上有一个执行环境，可以按你的要求调用工具，并把结果贴回来。'
+    ? '你是这个 DSH 会话里持续工作的同一个助手本人。下面【会话记录】里标记为【助手】的内容都是你自己之前步骤说过的话和工具调用，'
+      + '【工具结果】是你自己调用工具后的返回，不是别的模型或别人的工作。需要动手时调用 API 提供的 dshtool，把本机工具调用写进 code；'
+      + '请从最新结果接着做，不要重新介绍或分析已经完成的用户问题，也不要说“之前的模型/上一个模型”。'
+    : '你是这个 DSH 会话里持续工作的同一个助手本人。下面【会话记录】里标记为【助手】的内容都是你自己之前步骤说过的话，'
+      + '【工具结果】是你自己调用工具后的返回，不是别的模型或别人的工作。'
+      + '我这台电脑上有一个执行环境，可以按你的要求调用工具，并把结果贴回来。'
       + '请直接推进任务，不要复述下面这些说明。\n'
       + '【只用这一条通道】不要使用你自带的任何工具（终端/bash/read/write/edit/glob/grep/webfetch/任务/子代理等），'
       + '一次也不要用：那些跑在你自己的环境里，看不到我这台机器，还会被权限拦下来导致整轮失败。'
@@ -286,7 +343,11 @@ function buildOpencodePrompt({ system, messages, tools, maxChars, native = false
 
   const exampleTool = toolList.find((tool) => typeof tool?.name === 'string')?.name ?? '工具名';
   const protocol = native
-    ? '【工具】直接使用 API 提供的工具；不要输出 json 代码块来假装调用工具，也不要用任何未提供的工具。'
+    ? `【怎么调用工具】
+需要执行操作时，调用 API 提供的 dshtool：
+- code：写一句或多句 JS 风格调用，格式固定为 await tools.工具名(JSON参数)，例如 await tools.read({"file_path":"/tmp/a.txt"})。工具名不是合法 JS 标识符时写成 await tools["工具名"]({...})；一次可以写多个 await，用换行分开。参数必须是 JSON 对象（键名用双引号），也可以用单引号或未加引号的键。
+- description：5-10 个词说明这次调用。
+只能使用【可用工具】里出现过的名字；不要输出 json 代码块来假装调用工具，也不要用任何未提供的工具。`
     : toolList.length > 0
     ? `【怎么调用工具】
 需要执行操作时，输出一个 json 代码块，块里只有一个对象，name 和 arguments 两个字段都不能少：
@@ -302,7 +363,8 @@ function buildOpencodePrompt({ system, messages, tools, maxChars, native = false
 
   const rules = native
     ? '【输出要求】只输出你此刻要对用户说的话，或直接发起工具调用；不要加「用户：」「助手：」前缀，不要解释这份说明。\n'
-      + '【省时间】需要好几个工具才能推进时，可以一次调用多个，不要一个一个等。'
+      + '【连续性】不要重新分析用户最初的问题，也不要说“之前的模型/上一个模型”；直接从最新工具结果继续当前任务。\n'
+      + '【省时间】需要好几个工具才能推进时，可以在一条 dshtool 的 code 里写多个 await 调用，也可以一次发起多个 dshtool，不要一个一个等。'
     : '【输出要求】只输出你此刻要对用户说的话（或工具调用块），不要加「用户：」「助手：」前缀，不要解释这份说明。\n'
       + '【省时间】需要好几个工具才能推进时，把你需要的调用一次性全部写出来（多个 json 代码块放在同一条回复里），'
       + '不要一次只给一个调用再等一轮——每多一轮就多等一次。';
@@ -312,7 +374,11 @@ function buildOpencodePrompt({ system, messages, tools, maxChars, native = false
     .join('\n\n');
 
   const remaining = Math.max(0, budget - fixed.length - 200);
-  const toolListText = !native && toolList.length > 0 ? renderTools(toolList, Math.max(800, Math.round(remaining * 0.45))) : '';
+  const toolListText = toolList.length > 0
+    ? (native
+      ? renderNativeTools(toolList, Math.max(800, Math.round(remaining * 0.55)))
+      : renderTools(toolList, Math.max(800, Math.round(remaining * 0.45))))
+    : '';
 
   // 会话记录：从后往前取，够 budget 就停。
   const pieces = [];
@@ -320,6 +386,7 @@ function buildOpencodePrompt({ system, messages, tools, maxChars, native = false
   for (let index = list.length - 1; index >= 0; index -= 1) {
     const message = list[index];
     if (index === lastUserIndex) continue;
+    if (index === taskUserIndex) continue;
     if (skipTool && index === list.length - 1) continue;
     const role = message?.role === 'assistant' ? '助手' : message?.role === 'tool' ? '工具结果' : '用户';
     const text = blocksOf(message);
@@ -334,12 +401,61 @@ function buildOpencodePrompt({ system, messages, tools, maxChars, native = false
   // 模型服务按前缀缓存 prompt：任务块一旦夹在中间，后面所有内容每轮都要重新算。
   const parts = [header];
   if (systemText) parts.push(`【补充指令】\n${systemText.slice(0, 6000)}`);
-  if (toolListText) parts.push(`【可用工具】\n${toolListText}`);
+  if (toolListText) parts.push(`${native ? '【可用工具（用 await tools.名字({...}) 调用）】' : '【可用工具】'}\n${toolListText}`);
   if (protocol) parts.push(protocol);
   parts.push(rules);
   if (pieces.length > 0) parts.push(`【会话记录】\n${pieces.join('\n\n')}`);
   parts.push(taskBlock);
   return parts.join('\n\n');
+}
+
+function buildContinuationPrompt({ messages, startIndex, maxChars, native = false }) {
+  const list = Array.isArray(messages) ? messages : [];
+  const start = Math.max(0, Math.min(list.length, Number(startIndex) || 0));
+  const toolNames = new Map();
+  for (const message of list) {
+    for (const block of Array.isArray(message?.content) ? message.content : []) {
+      if (block && block.type === 'tool-call' && typeof block.id === 'string') toolNames.set(block.id, block.name);
+    }
+  }
+  const budget = Math.max(2000, Number(maxChars) || DEFAULT_PROMPT_CHARS);
+  const sections = [];
+  let used = 0;
+  const add = (label, text, cap) => {
+    const body = String(text || '').trim();
+    if (!body) return;
+    const room = Math.max(400, budget - used - 200);
+    const piece = `【${label}】\n${body.slice(0, Math.min(cap, room))}`;
+    if (used + piece.length + 2 > budget && sections.length > 0) return;
+    sections.push(piece);
+    used += piece.length + 2;
+  };
+  for (let index = start; index < list.length; index += 1) {
+    const message = list[index];
+    if (!message || message.role === 'assistant') continue;
+    if (message.role === 'tool') {
+      const name = toolNames.get(message.toolCallId) || '工具';
+      const flag = message.isError === true ? '工具执行失败' : '工具执行结果';
+      add(flag + `（${name}）`, blocksOf(message).slice(0, 12000) || '（没有输出）', 12000);
+      continue;
+    }
+    if (message.role === 'user') {
+      add('用户最新消息', blocksOf(message).slice(0, 8000), 8000);
+      continue;
+    }
+    if (message.role === 'system' || message.role === 'developer') {
+      add('系统更新', blocksOf(message).slice(0, 4000), 4000);
+    }
+  }
+  if (sections.length === 0) sections.push('【新到达的内容】\n（没有新的工具结果或用户消息，请直接从刚才停下的位置继续。）');
+  return [
+    '【继续同一个对话】',
+    '你正在这个 OpenCode 会话中继续刚才的任务，不是新对话。下面是上一步之后新到的内容；之前的对话、工具调用和你的步骤都还在这个会话里。',
+    ...sections,
+    native
+      ? '请直接基于以上内容继续当前任务：需要更多操作就继续调用 dshtool；任务完成就直接回答。不要重新分析、复述或重复前面已经完成的步骤，也不要说“之前的模型/上一个模型”。'
+      : '请直接基于以上内容继续当前任务：需要操作就输出 json 工具块；任务完成就直接回答。不要重新分析、复述或重复前面已经完成的步骤，也不要说“之前的模型/上一个模型”。',
+  ].join('\n\n');
 }
 
 /**
@@ -433,10 +549,27 @@ export class OpenCodeAdapter {
     return { model: await this.resolveModel(provider, model, signal), stream: (options) => this.stream(options) };
   }
 
-  /** DSH 会话 → opencode 会话（主链路每次给全量上下文，这里只做记录/排查）。 */
+  /** DSH 会话 → opencode 会话（同一个 DSH 会话固定复用同一个 opencode 会话）。 */
   sessionKey(options) {
     const key = options.sessionId || options.eagentAgentId || options.agentId || '';
     return String(key || 'default');
+  }
+
+  sessionState(key, messages) {
+    const entry = this.sessions[key];
+    if (!entry || typeof entry !== 'object' || typeof entry.sessionId !== 'string' || !entry.sessionId) return null;
+    const seenCount = Number(entry.seenCount);
+    if (!Number.isFinite(seenCount) || seenCount < 0 || seenCount > messages.length) return null;
+    return { sessionId: entry.sessionId, seenCount: Math.floor(seenCount) };
+  }
+
+  rememberSession(key, sessionId, seenCount) {
+    if (!sessionId) return;
+    const current = this.sessions[key];
+    const previous = current && typeof current === 'object' ? current : {};
+    if (previous.sessionId === sessionId && previous.seenCount === seenCount) return;
+    this.sessions[key] = { ...previous, sessionId, seenCount };
+    writeSessions(this.sessions);
   }
 
   argsFor(model, sessionId, native = false) {
@@ -445,9 +578,8 @@ export class OpenCodeAdapter {
     if (native) args.push('--agent', 'dsh-native');
     else if (this.auto) args.push('--auto');
     if (this.variant) args.push('--variant', this.variant);
-    // 显式给标题：不给的话 opencode 每跑一次都先发一遍「起标题」的模型调用，
-    // 白多一次往返（实测 6-7 秒 → 4.4 秒）。
-    args.push('--title', `dsh-${Date.now().toString(36)}`);
+    // 新建会话时显式给标题：不给的话 opencode 每跑一次都先发一遍「起标题」的模型调用。
+    if (!sessionId) args.push('--title', `dsh-${Date.now().toString(36)}`);
     return args;
   }
 
@@ -455,7 +587,7 @@ export class OpenCodeAdapter {
    * 跑一次 opencode，边读边把文本增量 yield 出去（用户马上能看到字），
    * 结束时 return { text, sessionId, failure, stderr, code, aborted, tokens }。
    */
-  async *runStream(model, prompt, { signal, tools = [], native = false } = {}) {
+  async *runStream(model, prompt, { signal, tools = [], native = false, sessionId = '' } = {}) {
     let text = '';
     let seenSession = '';
     let stderr = '';
@@ -547,8 +679,7 @@ export class OpenCodeAdapter {
       fn();
     };
 
-    // 每次只送「本轮上下文」，不用 -s 续接 opencode 自己的会话：
-    // 否则 DSH 的全量历史 + opencode 侧历史会被重复喂一遍，白白翻倍。
+    // 首次给全量上下文建立会话；后续用 -s 续接同一个 opencode 会话，只送新增消息。
     const childEnv = { ...process.env };
     if (nativeRuntime) {
       childEnv.OPENCODE_CONFIG_CONTENT = nativeRuntime.configContent;
@@ -557,7 +688,7 @@ export class OpenCodeAdapter {
       childEnv.DSH_OC_TOKEN = callbackToken;
       childEnv.DSH_OC_PLUGIN_LOG = nativeRuntime.pluginLog;
     }
-    const child = spawn(this.bin, this.argsFor(model, '', Boolean(nativeRuntime)), {
+    const child = spawn(this.bin, this.argsFor(model, sessionId, Boolean(nativeRuntime)), {
       cwd: this.workspace,
       env: childEnv,
       windowsHide: true,
@@ -745,18 +876,30 @@ export class OpenCodeAdapter {
   async *stream(options) {
     const finishError = (message, code) => ({ type: 'finish', reason: { kind: 'error', failure: { message, code } } });
     const finishStop = () => ({ type: 'finish', reason: { kind: 'stop' } });
-    const model = options.model?.id || this.models[0];
-
+    let model = options.model?.id || this.models[0];
+    // 仅在同为内置 opencode 匿名通道的模型之间轮换，不碰账号池的 API Key。
+    const anonymousFallbacks = this.models.filter((m) => /^opencode\//.test(m) && m !== model);
+    let anonymousFallbackIndex = 0;
     if (options.signal?.aborted) { yield finishStop(); return; }
 
     const isAux = options.purpose !== undefined && options.purpose !== null && options.purpose !== '';
     const messages = Array.isArray(options.messages) ? options.messages : [];
     const tools = Array.isArray(options.tools) ? options.tools : [];
     const native = !isAux && this.nativeTools !== false && tools.length > 0;
+    const key = this.sessionKey(options);
+    const storedSession = !isAux ? this.sessionState(key, messages) : null;
+    const previousSessionId = storedSession?.sessionId || '';
 
     let prompt;
     if (isAux) {
       prompt = auxPrompt(options);
+    } else if (storedSession) {
+      prompt = buildContinuationPrompt({
+        messages,
+        startIndex: storedSession.seenCount,
+        maxChars: this.maxPromptChars,
+        native,
+      });
     } else {
       prompt = buildOpencodePrompt({ system: options.system, messages, tools, maxChars: this.maxPromptChars, native });
       if (!prompt || prompt.trim().length === 0) {
@@ -766,9 +909,11 @@ export class OpenCodeAdapter {
     }
 
     const startedAt = Date.now();
+    const seenCountAtCall = messages.length;
     this.log?.info?.(
       `stream start model=${model} purpose=${isAux ? String(options.purpose) : '-'} ` +
-        `messages=${messages.length} tools=${tools.length} native=${native} promptChars=${prompt.length}`,
+        `messages=${messages.length} tools=${tools.length} native=${native} ` +
+        `session=${previousSessionId ? 'continue' : 'new'} promptChars=${prompt.length}`,
     );
 
     // 边跑边吐：模型一开口就把增量发出去，DSH 那边立刻能看到字，不用等整段跑完。
@@ -783,6 +928,18 @@ export class OpenCodeAdapter {
     let textIndex = -1;
     let blockIndex = 0;
     let textBlockStart = 0;
+    const resetOutput = () => {
+      streamed = '';
+      textBlockOpen = false;
+      reasoning = '';
+      reasonOpen = false;
+      reasonIndex = -1;
+      textIndex = -1;
+      blockIndex = 0;
+      textBlockStart = 0;
+      hold = '';
+      sealed = false;
+    };
 
     const pull = (delta) => {
       hold += delta;
@@ -809,7 +966,7 @@ export class OpenCodeAdapter {
     let attempt = 0;
     for (;;) {
       attempt += 1;
-      const iterator = this.runStream(model, prompt, { signal: options.signal, tools, native });
+      const iterator = this.runStream(model, prompt, { signal: options.signal, tools, native, sessionId: previousSessionId });
       for (;;) {
         const step = await iterator.next();
         if (step.done) { result = step.value; break; }
@@ -849,19 +1006,22 @@ export class OpenCodeAdapter {
       if (result?.toolCalls?.length) break;
       // 有正文就成功；只有「空输出 + 瞬时错误」才重试，其它情况直接往下走（报错/结束）。
       if (result && String(result.text || '').trim()) break;
+      if (result?.failure && !streamed.trim() && !reasoning.trim()
+        && /free usage limit|quota|429|免费额度/i.test(String(result.failure))) {
+        const next = anonymousFallbacks[anonymousFallbackIndex++];
+        if (next) {
+          const previous = model;
+          model = next;
+          this.log?.warn?.(`opencode 匿名额度受限，切换免费模型 ${previous} → ${model}`);
+          resetOutput();
+          continue;
+        }
+        break;
+      }
       if (!isTransientEmpty(result?.failure)) break;
       if (attempt >= MAX_ATTEMPTS) break;
       // 重置流式状态，重试一次
-      streamed = '';
-      textBlockOpen = false;
-      reasoning = '';
-      reasonOpen = false;
-      reasonIndex = -1;
-      textIndex = -1;
-      blockIndex = 0;
-      textBlockStart = 0;
-      hold = '';
-      sealed = false;
+      resetOutput();
       this.log?.warn?.(`opencode 空输出（瞬时错误）第 ${attempt}/${MAX_ATTEMPTS} 次，重试：${result?.failure || '无明确原因'}`);
     }
 
@@ -897,6 +1057,8 @@ export class OpenCodeAdapter {
         yield finishError(`opencode 试图调用未提供的工具：${blocked.name || '未知工具'}`, 'opencode_native_tool');
         return;
       }
+      const nextSessionId = result.sessionId || previousSessionId;
+      if (!isAux && nextSessionId) this.rememberSession(key, nextSessionId, seenCountAtCall);
       let index = blockIndex;
       for (const call of result.toolCalls) {
         const id = call.id || uniqueId('call');
@@ -939,10 +1101,9 @@ export class OpenCodeAdapter {
       return;
     }
 
-    const key = this.sessionKey(options);
-    if (result.sessionId && result.sessionId !== this.sessions[key]) {
-      this.sessions[key] = result.sessionId;
-      writeSessions(this.sessions);
+    {
+      const nextSessionId = result.sessionId || previousSessionId;
+      if (!isAux && nextSessionId) this.rememberSession(key, nextSessionId, seenCountAtCall);
     }
 
     const finalText = result.text;

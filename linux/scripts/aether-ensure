@@ -1,0 +1,6 @@
+#!/bin/bash
+# 引擎启动时调用：确保美国出口在跑，并挂上看门狗
+"$HOME/bin/aether-ctl" status >/dev/null 2>&1 || "$HOME/bin/aether-ctl" start >/dev/null 2>&1
+if ! pgrep -f "bin/aether-watch" >/dev/null 2>&1; then
+  exec setsid "$HOME/bin/aether-watch" >/dev/null 2>&1
+fi

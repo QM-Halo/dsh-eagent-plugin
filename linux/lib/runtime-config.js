@@ -35,9 +35,10 @@ export const RUNTIME_FIELDS = {
   // —— 测试：探活与模型 ——
   probeConcurrency:    { def: 10,     min: 1,       max: 40,      step: 1,     unit: '路',   group: '测试',   label: '探活并发几条' },
   probeTimeoutMs:      { def: 12000,  min: 3000,    max: 60000,   step: 1000,  unit: '毫秒', group: '测试',   label: '单条探活超时' },
-  matrixConcurrency:   { def: 10,     min: 1,       max: 20,      step: 1,     unit: '路',   group: '测试',   label: '模型测试并发' },
-  matrixTimeoutMs:     { def: 6000,   min: 2000,    max: 60000,   step: 1000,  unit: '毫秒', group: '测试',   label: '单个模型超时' },
-  resultFreshMs:        { def: 1800000,min: 60000,   max: 86400000,step: 60000, unit: '毫秒', group: '测试',   label: '结果多久算过期（探活与模型共用）' },
+  // 旧模型矩阵页已下线；这两个字段只被遗留的矩阵探针内部读取，隐藏不再上界面。
+  matrixConcurrency:   { def: 10,     min: 1,       max: 20,      step: 1,     unit: '路',   group: '测试',   hidden: true, label: '模型测试并发（旧矩阵）' },
+  matrixTimeoutMs:     { def: 6000,   min: 2000,    max: 60000,   step: 1000,  unit: '毫秒', group: '测试',   hidden: true, label: '单个模型超时（旧矩阵）' },
+  resultFreshMs:        { def: 1800000,min: 60000,   max: 86400000,step: 60000, unit: '毫秒', group: '测试',   label: '探活结果多久算过期' },
 
   // —— WARP 出口：账号 × 隧道 ——
   // EXITS_PER_ACCOUNT_V1（m14077）：额度按隧道拿到的 IPv6 /64 计，
@@ -76,8 +77,9 @@ export const RUNTIME_FIELDS = {
   coolMs:         { def: 1800000,min: 60000,   max: 86400000,step: 60000, unit: '毫秒', group: '发送', label: '通道冷却多久再重试' },
 
   // —— 面板：多久刷一次 ——
-  panelIntervalMs:     { def: 5000,   min: 1000,    max: 60000,   step: 1000,  unit: '毫秒', group: '面板', label: '面板刷新间隔' },
-  exitIpIntervalMs:    { def: 30000,  min: 5000,    max: 600000,  step: 5000,  unit: '毫秒', group: '面板', label: '出口 IP 多久探一次' },
+  // 面板刷新由 App 数据回调和插件内部定时器负责，不再作为用户参数；字段保留给旧配置读取。
+  panelIntervalMs:     { def: 5000,   min: 1000,    max: 60000,   step: 1000,  unit: '毫秒', group: '面板', hidden: true, label: '面板刷新间隔（内部）' },
+  exitIpIntervalMs:    { def: 30000,  min: 5000,    max: 600000,  step: 5000,  unit: '毫秒', group: '测试',   label: '出口 IP 自动探测间隔' },
   quoteIntervalMs:     { def: 30000,  min: 5000,    max: 600000,  step: 5000,  unit: '毫秒', group: '面板', hidden: true, label: '自动筛选多久跑一次' },
 };
 
@@ -85,7 +87,7 @@ export const RUNTIME_FIELDS = {
  * GROUP_ORDER_V1（m14723）：UI 按这个顺序渲染分组，不靠对象键顺序。
  * 编排依据是用户的实际操作流：先看池子 → 再管通道和账号 → 然后才是测试/发送/刷新频率。
  */
-export const GROUP_ORDER = ['出口 IP 池', '通道与账号', '测试', '发送', '面板'];
+export const GROUP_ORDER = ['出口 IP 池', '通道与账号', '测试', '发送'];
 
 let _cache = null;
 let _cacheStamp = '';
@@ -172,4 +174,3 @@ export function runtimeGroups() {
   for (const g of order) if (!seen.has(g)) final.push(g);
   return final.map((group) => ({ group, fields: bucket.get(group) }));
 }
-

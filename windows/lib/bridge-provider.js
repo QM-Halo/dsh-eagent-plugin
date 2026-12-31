@@ -22,9 +22,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync, realpathSync } from 'node:fs';
 import { bunFetch } from './bun-tls.js';
+import { shapeFreeChatPayload, restoreShapedToolName } from './opencode-free-shaping.js';
 // RUNTIME_PARAMS_V1（m13846）：并发/超时/冷却都可由用户调。
 import { readRuntime } from './runtime-config.js';
-import { warpStatus, readyWarpProxies, markExitState, batchProxies } from './warp-egress.js';
+import { warpStatus, readyWarpProxies, markExitState, batchProxies, segOfProxy } from './warp-egress.js';
 
 import { swallow } from './swallow.js';
 import { blog } from './bridge-log.js';
@@ -61,7 +62,7 @@ export function loadProbeCache() {
 
 const DEFAULT_BASE_URL = 'https://opencode.ai/inference/openai/v1';
 const DEFAULT_API_KEY = 'public';
-const DEFAULT_USER_AGENT = 'opencode/latest/2.2.0/cli';
+const DEFAULT_USER_AGENT = 'opencode/latest/2.1.1/cli';
 const MAX_TOKENS = 32000;
 
 // —— ID 编码（对齐 bridge：ses_/msg_ + 48bit 时间戳 + 14 base62）——
@@ -332,6 +333,16 @@ function gitRootOf(dir) {
     dir = parent;
   }
 }
+function requestEnvironment() {
+  const cwd = process.cwd();
+  const root = gitRootOf(cwd);
+  return {
+    workingDirectory: cwd,
+    workspaceRoot: root ?? cwd,
+    isGitRepo: root !== undefined,
+    platform: process.platform,
+  };
+}
 function buildSystem(envBlock) {
   return `Today's date: ${new Date().toISOString().slice(0, 10)}\n\nHere is some useful information about the environment you are running in:\n${envBlock}`;
 }
@@ -589,6 +600,26 @@ export function probeProxy(raw, opts = {}) {
 }
 
 /**
+ * 只验「隧道能不能出站」的探针（不调用模型、不消耗 opencode 免费额度）。
+ * 免费额度按出口 IP 的 /64 分桶，启动/巡检阶段每调一次模型就会吃掉用户
+ * 真正要用的那一份；实测启动验字 10/10 后，用户下一次请求 10 条全 429。
+ * 真实额度由 bridgeSend 的请求结果判断，429 时换批。
+ */
+export async function probeTunnelLive(raw, opts = {}) {
+  const px = asProxy(raw);
+  const proxy = px ? proxyRawText(px) : '';
+  const started = Date.now();
+  if (!proxy) return { ok: false, kind: 'network', status: 0, ms: 0, detail: '没有代理' };
+  try {
+    const seg = await segOfProxy(proxy, Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 12000);
+    if (seg) {
+      return { ok: true, kind: 'usable', status: 200, ms: Date.now() - started, detail: '连通', seg };
+    }
+  } catch { /* 下面统一报 network */ }
+  return { ok: false, kind: 'network', status: 0, ms: Date.now() - started, detail: '连不上' };
+}
+
+/**
  * 要求“真出字”的探活。notext 是请求级随机结果（reasoning 吃光 token、
  * 上游软限流只回 usage），不等于出口坏；连续两次 notext 才判坏。
  */
@@ -609,18 +640,22 @@ async function probeProxyOnce(raw, opts = {}) {
   const baseUrl = (String(opts.baseUrl || '').trim() || DEFAULT_BASE_URL).replace(/\/+$/, '');
   const apiKey = String(opts.apiKey || '').trim() || DEFAULT_API_KEY;
   const started = Date.now();
-  // PROBE_TEXT_PROMPT_V2：探活只问一句，但 system 必须带官方 <env> 块。
-  // 缺了它网关会回一个伪装成 429「额度用完」的拒绝（协议闸门），不是真额度。
-  // 环境块保持精简，避免 reasoning 模型先思考甚至尝试调工具。
-  const messages = [
-    { role: 'system', content: `${buildSystem(environmentBlock(process.cwd()))}\n\nReply with the single word: ok. Do not call any tool.` },
-    { role: 'user', content: 'hi' },
-  ];
-  const makeBody = (withToolChoice) => JSON.stringify({
+  // 和账号池网关一样，免费通道只接受按官方 CLI 形状整形过的 agent 请求。
+  const shaped = shapeFreeChatPayload({
+    model,
+    messages: [
+      { role: 'system', content: `${buildSystem(environmentBlock(process.cwd()))}\n\nReply with the single word: ok. Do not call any tool.` },
+      { role: 'user', content: 'hi' },
+    ],
+    tools: null,
+    environment: requestEnvironment(),
+  });
+  const messages = shaped.messages;
+  const tools = shaped.tools;
+  const makeBody = () => JSON.stringify({
     model,
     messages,
-    tools: [READ_ANCHOR],
-    ...(withToolChoice ? { tool_choice: 'none' } : {}),
+    tools,
     stream: true,
     stream_options: { include_usage: true },
     // PROBE_REQUIRE_TEXT_NEEDS_TOKENS_V2：64 仍可能被 reasoning 吃光，给 256。
@@ -631,23 +666,11 @@ async function probeProxyOnce(raw, opts = {}) {
     res = await bunFetch(baseUrl + '/chat/completions', {
       method: 'POST',
       headers: chatHeaders(apiKey, mintSessionId(), mintRequestId()),
-      body: makeBody(!!opts.requireText),
+      body: makeBody(),
       timeout: timeoutMs,
       proxy: proxy ? proxyRawText(proxy) : '',
       signal: opts.signal,
     });
-    // 兼容不认 tool_choice 的网关：400 时去掉它重发一次，别把出口误判成坏。
-    if (res && res.status === 400 && opts.requireText) {
-      await res.text().catch(() => '');
-      res = await bunFetch(baseUrl + '/chat/completions', {
-        method: 'POST',
-        headers: chatHeaders(apiKey, mintSessionId(), mintRequestId()),
-        body: makeBody(false),
-        timeout: timeoutMs,
-        proxy: proxy ? proxyRawText(proxy) : '',
-        signal: opts.signal,
-      });
-    }
   } catch (err) {
     const msg = String((err && err.message) || err).slice(0, 120);
     return { ok: false, kind: 'network', status: 0, ms: Date.now() - started, model, error: msg, detail: msg };
@@ -811,9 +834,10 @@ function streamChatNode({ baseUrl, apiKey, sessionId, requestId, model, messages
       'accept-encoding': 'gzip, deflate, br, zstd',
       'x-opencode-client': 'cli',
       'x-opencode-project': 'global',
+      'x-session-affinity': sessionId,
+      'X-Session-Id': sessionId,
       'x-opencode-session': sessionId,
       'x-opencode-session-id': sessionId,
-      'x-opencode-request': requestId,
       'content-length': Buffer.byteLength(body),
     };
 
@@ -879,10 +903,11 @@ function chatHeaders(apiKey, sessionId, requestId) {
     'user-agent': DEFAULT_USER_AGENT,
     'x-opencode-client': 'cli',
     'x-opencode-project': 'global',
-    'x-opencode-request': requestId,
+    'x-session-affinity': sessionId,
+    'X-Session-Id': sessionId,
     'x-opencode-session': sessionId,
     'x-opencode-session-id': sessionId,
-    accept: 'text/event-stream',
+    accept: '*/*',
   };
 }
 
@@ -971,12 +996,20 @@ async function bridgeOnce({ baseUrl, apiKey, model, payload, sessionId, signal, 
   const envBlock = environmentBlock(process.cwd());
   // NATIVE_LOOP_V1：调用方可以给完整 messages（原生工具循环要自己管
   // assistant(tool_calls) / tool(结果) 的来回），给了就不再用「system+user」两段式。
-  const messages = (Array.isArray(messagesIn) && messagesIn.length)
+  let messages = (Array.isArray(messagesIn) && messagesIn.length)
     ? messagesIn
     : [
       { role: 'system', content: buildSystem(envBlock) },
       { role: 'user', content: payload },
     ];
+  const shaped = shapeFreeChatPayload({
+    model,
+    messages,
+    tools: Array.isArray(tools) && tools.length ? tools : null,
+    environment: requestEnvironment(),
+  });
+  messages = shaped.messages;
+  const shapedTools = shaped.tools;
   let text = '';
   let reasoning = '';
   let steps = '';
@@ -1030,7 +1063,7 @@ async function bridgeOnce({ baseUrl, apiKey, model, payload, sessionId, signal, 
   };
   await streamChat({
     baseUrl, apiKey, sessionId, requestId, model, messages, signal, proxy: tunnel, timeoutMs,
-    tools: Array.isArray(tools) && tools.length ? tools : null,
+    tools: shapedTools,
     reasoningEffort,
     onEvent: (buf) => consume(buf),
   });
@@ -1049,7 +1082,7 @@ async function bridgeOnce({ baseUrl, apiKey, model, payload, sessionId, signal, 
     // 由调用方拼 assistant + tool 消息，不再翻译成 eagent_tool 文本块。
     const toolCalls = [];
     for (const call of nativeCalls.values()) {
-      const name = String(call.name || '').trim();
+      const name = String(restoreShapedToolName(call.name, shaped.toClient) || '').trim();
       if (!name) continue;
       toolCalls.push({ id: String(call.id || ('call_' + toolCalls.length)), name, argsRaw: String(call.args || '').trim() || '{}' });
     }
@@ -1059,7 +1092,7 @@ async function bridgeOnce({ baseUrl, apiKey, model, payload, sessionId, signal, 
     const blocks = [];
     for (const call of nativeCalls.values()) {
       // WIRE_NAME_MAP_V1：上游只接受 [a-z0-9] 的 wire 名，这里映射回真实工具名。
-      const rawName = String(call.name || '').trim();
+      const rawName = String(restoreShapedToolName(call.name, shaped.toClient) || '').trim();
       const name = String((toolMap && toolMap[rawName]) || rawName).trim();
       if (!name) continue;
       const argsRaw = String(call.args || '').trim() || '{}';
@@ -1101,10 +1134,11 @@ function chooseProxies(site, opts, model) {
   let livePorts = null;
   try {
     for (const r of warpStatus().running || []) {
+      if (!r || r.static) continue;
       const p2 = String((r && r.proxy) || '');
       if (p2 && !listed.includes(p2)) listed.push(p2);
     }
-    livePorts = new Set((warpStatus().running || []).map((r) => Number(r.port)));
+    livePorts = new Set((warpStatus().running || []).filter((r) => r && !r.static).map((r) => Number(r.port)));
   } catch { /* warp 模块不是必需的 */ }
   // LOCAL_EXIT_LIVE_ONLY_V1（m18155）：双缓冲换批会把下台那批的隧道关掉，
   // 但池子（config.json 的 proxies）里还留着它们的 socks5://127.0.0.1:port。
@@ -1435,7 +1469,10 @@ export async function bridgeSend(site, prompt, opts = {}) {
     try {
       const port = Number(settled.proxy && settled.proxy.port);
       if (port && /^127\.0\.0\.1$/.test(String(settled.proxy.host || ''))) {
-        markExitState(port, { kind: isQuotaErr(settled.err) ? 'quota' : 'network' });
+        markExitState(port, {
+          kind: isQuotaErr(settled.err) ? 'quota' : 'network',
+          resetInMs: isQuotaErr(settled.err) ? (Number(settled.err.resetInMs) || parseRetryAfterMs(settled.res) || 3600000) : 0,
+        });
         // FAIL_WRITEBACK_V1：面板读的是 .bridge-probe.json（probeCache），
         // 只写 exit-state 面板照样显示「✅ 能用」—— 用户实测报错、面板却说它好，
         // 就是这么来的。这里把真实发送的结论一并写进探活缓存：
@@ -1541,6 +1578,17 @@ export async function bridgeSend(site, prompt, opts = {}) {
       // 连不上的靠重抽（REDRAW）去救，不该拉低额度判断的门槛。
       const triedTotal = Math.max(1, Math.min(attempts, MAX_TRIES));
       const exhausted = quotaHits > 0 && quotaHits >= Math.max(1, triedTotal - netHits);
+      // ROTATE_CAP_V1：连续换了几轮新出口仍然全部 429，就必须收手报错。
+      // 原来每次换到「新批」都会把 grown/growless 清零，即使这批还是刚失败过的
+      // 同一批端口，也会无限重入 → 界面永远「进行中」，既不出字也不报错。
+      const rotateRounds = Number(opts.__rotateRounds) || 0;
+      if (exhausted && rotateRounds >= 2) {
+        throw Object.assign(new Error('出口池这一批额度都用完了，连续换了几轮仍然 429'), {
+          code: (quotaErr && quotaErr.code) || 'FREE_USAGE_LIMIT',
+          exhausted: true,
+          rotations: rotateRounds,
+        });
+      }
       // AUTO_ALLOC_ALWAYS_V1：换批恒开。
       // 原来这里读 .auto-alloc.json 的 enabled，关掉就 throw 让请求如实报错；
       // 用户原话「这个本来就是自动的，按钮去掉」—— 换批是插件的核心行为，
@@ -1577,7 +1625,7 @@ export async function bridgeSend(site, prompt, opts = {}) {
         try {
           const w0 = await import('./warp-egress.js');
           const batch = proxies.filter(Boolean).slice(0, 10);
-          const res = await Promise.all(batch.map((px) => probeProxy(px, { timeoutMs: 15000 }).catch(() => null)));
+          const res = await Promise.all(batch.map((px) => probeTunnelLive(px, { timeoutMs: 15000 }).catch(() => null)));
           batch.forEach((px, i) => {
             const r = res[i];
             if (r && r.ok && !back.includes(px)) back.push(px);
@@ -1614,7 +1662,7 @@ export async function bridgeSend(site, prompt, opts = {}) {
         // 双缓冲下这批出口是在后台「备用」阶段就打通并逐个上锁的，
         // 换批只是改了用哪批，不该让它们重新打通一遍（那等于把已经
         // 验过的 /64 又烧一遍）。锁是端口粒度的，隧道关掉时自动摘掉。
-        const want = Math.max(1, Math.min(Number(opts.__batchWant) > 0 ? Number(opts.__batchWant) : 2, 10));
+        const want = Math.max(1, Math.min(Number(opts.__batchWant) > 0 ? Number(opts.__batchWant) : (Number(readRuntime().batchSize) || 2), 10));
         // DUAL_ROTATE_V1（m18155）：换批 = 第一批下台、第二批上台、第三批开始起。
         // 这就是用户说的「双缓冲」：任何时候都保持两批 —— 一批在用、一批备好。
         // 优先走这条路径；只有登记表是空的时候（老用户第一次升级 / 隧道全关过）
@@ -1645,7 +1693,7 @@ export async function bridgeSend(site, prompt, opts = {}) {
                 // 让换批后重新达到锁平衡。否则换批后锁丢失（redraw-lock.json 空），
                 // 运行期重抽/池子对齐又乱动，平衡再次被打破。
                 lockAtEnd: true,
-                probeExit: (px) => probeProxy(px, { timeoutMs: 15000 }).catch(() => null),
+                probeExit: (px) => tunnelProbe(px).catch(() => null),
               })
                 .then((r) => blog(`第三批就位：B 批 ${r.standby.length} 条`))
                 .catch((e) => blog(`第三批失败 ${(e && e.message) || e}`));
@@ -1683,7 +1731,7 @@ export async function bridgeSend(site, prompt, opts = {}) {
             maxTries: Math.max(8, existing + 4),
             lanes: 6,
             deadlineAt: Date.now() + batchBudget,
-            probeExit: (px) => probeProxy(px, { timeoutMs: 15000 }),
+            probeExit: (px) => tunnelProbe(px),
           });
           blog(`换批抽签结束 抽到=${(grew.exits || []).length} 条`);
           for (const x of grew.exits || []) {
@@ -1698,7 +1746,7 @@ export async function bridgeSend(site, prompt, opts = {}) {
       if (fresh.length) {
         blog(`换批成功 新批=${fresh.length} 条 [${fresh.slice(0, 4).map(proxyRawText).join(' ')}] 继续 model=${model}`);
         try { opts.onProgress?.({ rotated: fresh.length, reason: `已换下一批（${fresh.length} 条通道），接着用 ${model} 跑` }); } catch { /* ignore */ }
-        return bridgeSend(site, prompt, { ...opts, __model: model, __grown: grownRounds + 1, __growless: 0, __batchWaited: false, __extraExits: fresh });
+        return bridgeSend(site, prompt, { ...opts, __model: model, __grown: grownRounds + 1, __growless: 0, __batchWaited: false, __extraExits: fresh, __rotateRounds: rotateRounds + 1 });
       }
       // 这一次没拿到新出口（账号池空了 / 注册被 Cloudflare 限流）。
       // GROW_GIVEUP_V1（m17628）——
@@ -1788,6 +1836,18 @@ export function bridgeSessionInfo(agentId) {
  *   blocked     → 403 免费档被限制
  *   network     → 代理连不上 / 隧道断 / 超时
  */
+
+/** 批次抽签/重抽时的探针：只验隧道连通，不调用模型。
+ * 免费额度按出口 /64 分桶且很小，任何模型探针都会吃掉真实请求的额度；
+ * 额度由真实请求的 429 结果发现并写回 exit-state。 */
+function tunnelProbe(raw) {
+  const timeoutMs = Math.max(4000, Math.min(Number(readRuntime().probeTimeoutMs) || 12000, 20000));
+  return probeTunnelLive(raw, { timeoutMs }).then((r) => {
+    const res = r || { ok: false, kind: 'network' };
+    return res.ok ? { ...res, kind: 'usable' } : res;
+  });
+}
+
 export function probeProxyModel(site, proxy, model, opts = {}) {
   return serialProbe(() => withProbeSlot(() => probeProxyModelOnce(site, proxy, model, opts)));
 }

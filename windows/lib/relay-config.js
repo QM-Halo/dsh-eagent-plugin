@@ -634,6 +634,8 @@ function relayRouteBlock(models, gw) {
     l.push('              low: low');
     l.push('              medium: medium');
     l.push('              high: high');
+    l.push('            compat:');
+    l.push('              supportsDeveloperRole: false');
   }
   return l;
 }
@@ -762,4 +764,99 @@ export async function ensureRelayGateway(configPath = relayConfigPath(), opts = 
     if (await probePort(host, port)) return { ok: true, started: true, pid: child.pid };
   }
   return { ok: false, error: '网关进程已拉起，但端口还没响应', pid: child.pid };
+}
+
+/* CORE_PROVIDERS_AUTO_V1：全新 profile 的 cordis.patch.yml 里没有 eagent-pool /
+ * opencode-pool 这两个 llm-pi-ai 供应商时，自动把模板里的两段补进 providers。
+ * 已有的同名段一律原样保留（用户自己改过的模型/地址不会被覆盖）。 */
+function coreProviderTemplates() {
+  let raw = '';
+  try { raw = fs.readFileSync(new URL('./provider-routes.yaml', import.meta.url), 'utf8'); } catch { return []; }
+  const blocks = [];
+  let cur = null;
+  for (const line of raw.split('\n')) {
+    const m = /^      ([a-z0-9-]+):\s*(#.*)?$/.exec(line);
+    if (m) {
+      if (cur) blocks.push(cur);
+      cur = { id: m[1], lines: [line] };
+    } else if (cur) {
+      cur.lines.push(line);
+    }
+  }
+  if (cur) blocks.push(cur);
+  for (const b of blocks) {
+    while (b.lines.length && !b.lines[b.lines.length - 1].trim()) b.lines.pop();
+  }
+  return blocks;
+}
+
+function spliceProviderBlocks(text, blocks) {
+  if (!blocks.length) return text;
+  const lines = text.split('\n');
+  const head = lines.findIndex((line) => /^- id:\s*llm-pi-ai\s*(#.*)?$/.test(line));
+  if (head < 0) {
+    const add = ['- id: llm-pi-ai', '  name: "@deepseek-ai/dsh-llm-pi-ai"', '  config:', '    providers:'];
+    for (const b of blocks) add.push(...b.lines);
+    const base = text.replace(/\s+$/, '');
+    return (base ? base + '\n' : '') + add.join('\n') + '\n';
+  }
+  let end = lines.length;
+  for (let i = head + 1; i < lines.length; i += 1) {
+    if (/^- /.test(lines[i])) { end = i; break; }
+  }
+  let prov = -1;
+  for (let i = head + 1; i < end; i += 1) {
+    if (/^    providers:\s*(#.*)?$/.test(lines[i])) { prov = i; break; }
+    if (/^    providers:\s*\{\s*\}\s*(#.*)?$/.test(lines[i])) { lines[i] = '    providers:'; prov = i; break; }
+  }
+  if (prov < 0) {
+    lines.splice(end, 0, '  config:', '    providers:', ...blocks.flatMap((b) => b.lines));
+    return lines.join('\n');
+  }
+  const existing = new Set();
+  for (let i = prov + 1; i < end; i += 1) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent <= 4) break;
+    if (indent === 6) {
+      const m = /^([A-Za-z0-9_.-]+):\s*(#.*)?$/.exec(line.trim());
+      if (m) existing.add(m[1]);
+    }
+  }
+  const missing = blocks.filter((b) => !existing.has(b.id));
+  if (!missing.length) return text;
+  let at = prov + 1;
+  while (at < end) {
+    const line = lines[at];
+    if (!line.trim() || line.length - line.trimStart().length > 4) { at += 1; continue; }
+    break;
+  }
+  lines.splice(at, 0, ...missing.flatMap((b) => b.lines));
+  return lines.join('\n');
+}
+
+export function syncCoreProviders(patchPath = relayProfilePath()) {
+  const blocks = coreProviderTemplates();
+  if (!blocks.length) {
+    return { ok: false, changed: false, added: [], error: '缺少 provider 模板 lib/provider-routes.yaml' };
+  }
+  let text = '';
+  try { text = fs.readFileSync(patchPath, 'utf8'); } catch { text = ''; }
+  const present = (id) => new RegExp('^      ' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ':\\s*(#.*)?$', 'm').test(text);
+  const added = blocks.filter((b) => !present(b.id)).map((b) => b.id);
+  let next = '';
+  try { next = spliceProviderBlocks(text, blocks); }
+  catch (e) { return { ok: false, changed: false, added: [], error: '生成配置失败：' + String((e && e.message) || e).slice(0, 60) }; }
+  const changed = next !== text;
+  if (changed) {
+    try {
+      fs.mkdirSync(path.dirname(patchPath), { recursive: true });
+      backupOnce(patchPath, text);
+      writeAtomic(patchPath, next);
+    } catch (e) {
+      return { ok: false, changed: false, added: [], error: '写入失败：' + String((e && e.message) || e).slice(0, 60) };
+    }
+  }
+  return { ok: true, changed, added, path: patchPath };
 }

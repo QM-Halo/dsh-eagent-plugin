@@ -35,16 +35,16 @@ import { localIpv4Candidates } from './lib/net-ifaces.js';
 import { ensureWarpWgExits, stopWarpWgExits, pruneWarpWgExits, startWarpWgCycle } from './lib/warp-wg.js';
 import { scanAdbCandidates } from './lib/adb-scan.js';
 // RELAY_STATION_V1：中转站 = CLIProxyAPI config.yaml → api-keys 的映射（面板第三个标签）。
-import { readRelay, saveRelayEntry, deleteRelayEntry, readGateway, gatewayModels, gatewayTestModel, syncRelayProvider, ensureRelayGateway, maskKey as maskRelayKey, entryId } from './lib/relay-config.js';
+import { readRelay, saveRelayEntry, deleteRelayEntry, readGateway, gatewayModels, gatewayTestModel, syncRelayProvider, syncCoreProviders, ensureRelayGateway, maskKey as maskRelayKey, entryId } from './lib/relay-config.js';
 import { DEFAULT_CLI_MODELS } from './lib/cli-provider.js';
 // RUNTIME_PARAMS_V1（m13846）：运行参数（探活并发、超时、冷却、刷新间隔……）全部可配。
 import { RUNTIME_FIELDS, readRuntime, writeRuntime, resetRuntime, runtimeGroups } from './lib/runtime-config.js';
-import { probeProxy, probeProxyText, probeProxyModel, DEFAULT_BRIDGE_MODELS, readLastProxy } from './lib/bridge-provider.js';
+import { probeProxy, probeProxyText, probeProxyModel, probeTunnelLive, DEFAULT_BRIDGE_MODELS, readLastProxy } from './lib/bridge-provider.js';
 // BRIDGE_LOG_V1 / AUTO_ALLOC_V1（m17628）：OpenCode 这条链路自己的日志与自动分配开关。
 import { readBridgeLog, clearBridgeLog, blog, BRIDGE_LOG_PATH } from './lib/bridge-log.js';
 // AUTO_ALLOC_ALWAYS_V1：自动换批恒开，这个模块不再被面板使用（保留文件供兼容）。
 
-import { startWarpExit, stopWarpExit, stopAllWarpExits, warpStatus, farmWarpAccounts, reapWarpOrphans, warpAccountStats, bootstrapWarp, ensureWarpBin, warmStandby, exitStateStats, markExitState, runtimeRedrawExit, segOfPort, redrawLockedFor, readRedrawLock, refreshBatchSegs, readExitState, standbyLast, readAutoReg, writeAutoReg, autoRegTick, autoRegCountdown, AUTO_COUNT_OPTIONS, autoRegRunning, probeExitIps, firstRunHint, dualBatchSetup, readBatches, noteImportedSegs, markBatch, writeAccountCursor, readAccountCycle, readStaticExits, listWarpAccounts, registerWarpAccount } from './lib/warp-egress.js';
+import { startWarpExit, stopWarpExit, stopAllWarpExits, warpStatus, farmWarpAccounts, reapWarpOrphans, warpAccountStats, bootstrapWarp, ensureWarpBin, warmStandby, exitStateStats, markExitState, runtimeRedrawExit, segOfPort, redrawLockedFor, readRedrawLock, refreshBatchSegs, readExitState, standbyLast, readAutoReg, writeAutoReg, autoRegTick, autoRegCountdown, AUTO_COUNT_OPTIONS, autoRegRunning, probeExitIps, firstRunHint, dualBatchSetup, readBatches, noteImportedSegs, markBatch, writeAccountCursor, readAccountCycle, listWarpAccounts, registerWarpAccount } from './lib/warp-egress.js';
 
 import { swallow } from './lib/swallow.js';
 export const name = 'dsh-eagent';
@@ -536,7 +536,21 @@ function writeBridgeConfigFile(patch) {
 const BRIDGE_PROXY_SCHEMES = ['http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h'];
 
 function bridgeSiteIndex(sites) {
-  return (sites || []).findIndex((s) => s && (String(s.id).toLowerCase() === 'opencode-bridge' || String(s.kind).toLowerCase() === 'bridge'));
+  const list = Array.isArray(sites) ? sites : [];
+  // SITE_PICK_V1：必须优先精确命中 opencode-bridge。池里还有同为 kind=bridge 的
+  // eagent-pool（排在最前）和 opencode-srvA，之前按「id 或 kind」取第一个命中，
+  // 结果所有「出口池对齐 / 写池子」都写到了 eagent-pool，真正给 8790 用的
+  // opencode-bridge.proxies 永远不更新（死端口清不掉、活出口加不进来 → 503）。
+  const exact = list.findIndex((s) => s && String(s.id).toLowerCase() === 'opencode-bridge');
+  if (exact >= 0) return exact;
+  try {
+    const active = String(readBridgeConfigFile().activeSite || '').toLowerCase();
+    if (active) {
+      const hit = list.findIndex((s) => s && String(s.id).toLowerCase() === active);
+      if (hit >= 0) return hit;
+    }
+  } catch { /* ignore */ }
+  return list.findIndex((s) => s && String(s.kind).toLowerCase() === 'bridge');
 }
 
 function readBridgeProxies() {
@@ -714,9 +728,10 @@ function writeMatrixCache() {
 function matrixKey(proxy, model) { return `${proxy}\n${model}`; }
 function matrixCell(proxy, model) { return readMatrixCache()[matrixKey(proxy, model)] || null; }
 let matrixRunning = '';
-// MATRIX_URGENT_V1：用户点选、要插队先测的出口（见 enqueueUrgentMatrix）。
-const urgentMatrix = new Set();
 let lastMatrixRun = null;
+// EXIT_MODEL_PROBE_ALL_V1：出口池「测试全部模型」照账号池的做法跑后台任务：
+// 不占界面的 pending，进度每 5 秒随面板 data 刷新；关掉面板也会继续测完。
+const exitModelProbe = { running: false, done: 0, total: 0, proxies: 0, models: 0, startedAt: 0, what: '' };
 
 /** 读当前 bridge 站点对象（带 model/baseUrl/apiKey），没有就 null。 */
 function readBridgeSite() {
@@ -787,7 +802,15 @@ async function probeOneProxyMatrix(proxy, models, concurrency = 0, onCell = null
       if (!model) return;
       // 单格实测 1~3 秒就返回（额度用完 / 模型下线都是立刻回 400/429），
       // 12 秒的上限只在真断网时才会用到，压到 6 秒让「卡住的格」早点放手。
-      const r = await probeProxyModel(site, proxy, model, { timeoutMs: readRuntime().matrixTimeoutMs });
+      // PROBE_ACCOUNT_METHOD_V1：改用账号池同一套探针 `probeProxy`。
+      // 经这条出口发一条按官方 CLI 整形过的最小请求，HTTP 200 就算能用。
+      const probe = await probeProxy(proxy, {
+        model,
+        baseUrl: site.baseUrl,
+        apiKey: site.apiKey,
+        timeoutMs: readRuntime().matrixTimeoutMs,
+      });
+      const r = probe && !probe.ok && probe.kind === 'model' ? { ...probe, kind: 'unavailable' } : probe;
       const cell = { ...r, at: Date.now() };
       readMatrixCache()[matrixKey(proxy, model)] = cell;
       rows.push({ model, ...cell });
@@ -827,67 +850,7 @@ function autoProbeTick() {
   // 入口的生死现在只由批次自己负责（起通道时每一条都验过），这层旧的筛选不再参与。
   // 下面 ② 模型矩阵、③ 出口 IP 探测照旧。
 
-  // ② 模型矩阵：把**所有在跑出口**的模型逐个测一轮，过期的自动重测。
-  //
-  // MATRIX_ALL_EXITS_V1：原来只看 panelModel().modelTarget（= pinned ||
-  // proxyShown[0]，也就是**永远只有第一条**），其余出口的格子从来没被刷新过。
-  // 实测：矩阵里 15 条出口，只有 6 条是 30 分钟内的，10 条是过期结论 ——
-  // 面板上那些出口的「模型状态」一直停在旧数据，用户以为不刷新。
-  // 现在按「过期程度」排队，一次 tick 补一条，补完轮到下一条，轮流把整池刷一遍。
-  try {
-    if (!matrixRunning) {
-      // MATRIX_URGENT_V1：用户点选的出口优先测（后台轮转排在它后面）。
-      let urgentPx = '';
-      if (urgentMatrix.size) {
-        urgentPx = urgentMatrix.values().next().value;
-        urgentMatrix.delete(urgentPx);
-      }
-      if (urgentPx) {
-        startProxyMatrix(urgentPx);
-      } else {
-        // MATRIX_SINGLE_TARGET_V1（改）：
-        // 两处需求要同时满足：
-        //   ① 出口池每行要显示「能用 N/12」→ 得轮转测**所有在跑出口**的模型；
-        //   ② 模型状态明细栏只显示 modelTarget（当前选中那条）的 12 个模型。
-        // 所以后台仍然轮转测整池，只是优先级上：
-        //   · modelTarget 先测（面板明细栏最相关）；
-        //   · 其余出口按「最旧一格」轮转补测（喂出口池 N/12）。
-        // 进度条不循环跳动的关键在 matrixProgress 的显示逻辑（只在该测
-        // modelTarget 时才显示「测模型中 N/12」，后台补测其它出口时静默）。
-        const models = DEFAULT_BRIDGE_MODELS;
-        const mx = readMatrixCache();
-        const freshMs = readRuntime().resultFreshMs;
-        let target = '';
-        try { target = panelModel().modelTarget || ''; } catch { target = ''; }
-        // 候选 = 所有在跑出口 + modelTarget（钉住/默认可能不在 running 里）
-        const targets = (warpStatus().running || [])
-          .filter((x) => x && x.proxy)
-          .map((x) => String(x.proxy));
-        if (target && !targets.includes(target)) targets.unshift(target);
-        if (target) targets.sort((a, b) => (a === target ? -1 : b === target ? 1 : 0));
-        const staleness = (px) => {
-          let oldest = 0;
-          for (const m of models) {
-            const c = mx[`${px}\n${m}`];
-            const at = c && c.at ? c.at : 0;
-            if (!at) return Number.MAX_SAFE_INTEGER;
-            if (oldest === 0 || at < oldest) oldest = at;
-          }
-          return oldest;
-        };
-        const overdue = targets
-          .filter((px) => models.some((m) => {
-            const c = mx[`${px}\n${m}`];
-            return !c || !c.at || Date.now() - c.at > freshMs;
-          }))
-          .sort((a, b) => (a === target ? -1 : b === target ? 1 : staleness(a) - staleness(b)));
-        if (overdue.length) {
-          startProxyMatrix(overdue[0]);
-        } else {
-        }
-      }
-    }
-  } catch (e) { swallow(e, 'index.js:742'); }
+  // ② 模型测试只在用户点「测试全部出口 / 单格」时运行，不再后台自动补测。
 
   // ③ 出口 IP：每 exitIpIntervalMs 探一次（在跑才有意义）。
   try {
@@ -989,7 +952,7 @@ async function refillShortBatch() {
       perBatch: short,
       deadlineAt: Date.now() + warpBudgetMs(),
       skipAccounts: used,
-      probeExit: (px) => probeProxy(px, { timeoutMs: 10000 }),
+      probeExit: (px) => probeTunnelLive(px, { timeoutMs: 10000 }),
     });
     const got = (r && (r.standby || []).length) || 0;
     blog(`补批完成：补到 ${got} 条`);
@@ -1039,10 +1002,9 @@ function syncPoolWithTunnels() {
   if (lockingNow) return;  // 正在上锁，别插进来清池子
   let cur = [];
   try { cur = readBridgeProxies(); } catch { return; }
-  if (!cur.length) return;
   const live = new Set();
   try {
-    for (const r of (warpStatus().running || [])) if (r && r.proxy) live.add(String(r.proxy));
+    for (const r of (warpStatus().running || [])) if (r && r.proxy && !r.static) live.add(String(r.proxy));
   } catch { return; }
   const isLocalWarp = (p) => /^socks5:\/\/127\.0\.0\.1:\d+$/i.test(String(p || ''));
   // POOL_SYNC_GUARD_V1：**绝不能因为一次瞬时读空就把池子清光**。
@@ -1157,7 +1119,7 @@ async function refreshRunningExitStates() {
   exitProbeRunning = true;
   lastExitProbeAt = Date.now();
   try {
-    const list = (warpStatus().running || []).filter((x) => x && x.proxy).map((x) => String(x.proxy));
+    const list = (warpStatus().running || []).filter((x) => x && x.proxy && !x.static).map((x) => String(x.proxy));
     if (!list.length) return;
     const limit = 3;
     for (let i = 0; i < list.length; i += limit) {
@@ -1166,9 +1128,20 @@ async function refreshRunningExitStates() {
       await Promise.all(band.map(async (proxy) => {
         const port = Number(String(proxy).split(':').pop());
         let res = null;
-        try { res = await probeProxy(proxy, { timeoutMs: 18000 }); }
+        // 周期巡检也只验隧道连通，不调用模型、不烧免费额度。
+        try { res = await probeTunnelLive(proxy, { timeoutMs: 18000 }); }
         catch (e) { res = { kind: 'network', detail: String(e && e.message || e) }; }
         const kind = String(res.kind || (res.ok ? 'usable' : 'unknown'));
+        // 真实请求已经写下 quota 的出口，不能被 15 秒后的连通探针改回 usable，
+        // 否则同一个已经被限流的 /64 会被反复选中，用户一直 429。
+        let keepQuota = false;
+        try {
+          const prev = readExitState()[String(port)];
+          if (prev && prev.kind === 'quota' && prev.at) {
+            const reset = Number(prev.resetInMs) || 3600000;
+            if (Date.now() < Number(prev.at) + reset) keepQuota = true;
+          }
+        } catch { /* ignore */ }
         // RUNTIME_REDRAW_V1：从 usable 掉成 quota 的那条，换账号重抽一次。
         //
         // 只处理「原本能用、现在没额度」这个转折（不是一探到 quota 就抽）：
@@ -1200,7 +1173,7 @@ async function refreshRunningExitStates() {
           redrawInFlight.add(port);
           runtimeRedrawExit({
             port,
-            probeExit: (px) => probeProxy(px, { timeoutMs: 10000 }),
+            probeExit: (px) => probeTunnelLive(px, { timeoutMs: 10000 }),
             // SWAP_LIMIT_FROM_HITRATE_V1：换账号次数必须跟**实测命中率**挂钩。
             //
             // 原来固定 3 次。实测抽样 10 个账号（pickAccountsRoundRobin，
@@ -1239,26 +1212,28 @@ async function refreshRunningExitStates() {
           // 重抽期间这条的状态由重抽自己回写，这里先跳过避免覆盖。
           return;
         }
-        // 两个都要写：
-        //  · exit-state 给双缓冲挑「备好那批」用；
-        //  · probeCache（.bridge-probe.json）才是**面板**读的那一份 ——
-        //    原来只写 exit-state，面板照样显示「还没测」，白探。
-        try {
-          markExitState(port, { kind, ms: (res && res.ms) || 0, resetInMs: (res && res.resetInMs) || 0 });
-        } catch { /* ignore */ }
-        try {
-          const cache = readProbeCache();
-          cache[proxy] = {
-            ok: kind === 'usable',
-            kind,
-            ms: (res && res.ms) || 0,
-            at: Date.now(),
-            resetInMs: (res && res.resetInMs) || 0,
-            detail: String((res && (res.detail || res.error)) || '').slice(0, 80),
-          };
-          probeCache = cache;
-          writeProbeCache();
-        } catch { /* ignore */ }
+        if (!keepQuota) {
+          // 两个都要写：
+          //  · exit-state 给双缓冲挑「备好那批」用；
+          //  · probeCache（.bridge-probe.json）才是**面板**读的那一份 ——
+          //    原来只写 exit-state，面板照样显示「还没测」，白探。
+          try {
+            markExitState(port, { kind, ms: (res && res.ms) || 0, resetInMs: (res && res.resetInMs) || 0 });
+          } catch { /* ignore */ }
+          try {
+            const cache = readProbeCache();
+            cache[proxy] = {
+              ok: kind === 'usable',
+              kind,
+              ms: (res && res.ms) || 0,
+              at: Date.now(),
+              resetInMs: (res && res.resetInMs) || 0,
+              detail: String((res && (res.detail || res.error)) || '').slice(0, 80),
+            };
+            probeCache = cache;
+            writeProbeCache();
+          } catch { /* ignore */ }
+        }
       }));
     }
   } finally {
@@ -1273,31 +1248,6 @@ function scheduleAutoSweep() {
   return true;
 }
 
-/**
- * 一条出口 × 全部模型，一次性并发开跑（面板上「一次测完 10 个模型」和点代理行都用它）。
- * 用户嫌过「点一个测一个」太慢（m08787）——所以这里一次全发，不再要求逐格点。
- */
-/**
- * MATRIX_URGENT_V1：用户点选的出口插队。
- *
- * 后台轮转（MATRIX_ALL_EXITS_V1）会把 matrixRunning 一直占着，原来
- * startProxyMatrix 见它有值就 return false —— 用户点选后模型测试根本不启动，
- * 模型状态页全是「还没测」，看起来像「这条出口的模型全都连不上」。
- * 这里不跟后台抢：记成 urgent，后台那一轮结束时（matrixRunning 清空）
- * 由 autoProbeTick 优先取它。
- */
-function enqueueUrgentMatrix(proxy) {
-  const px = String(proxy || '').trim();
-  if (!px) return false;
-  urgentMatrix.add(px);
-  // 后台空着就立刻跑，不等下一 tick。
-  if (!matrixRunning && urgentMatrix.size) {
-    const next = urgentMatrix.values().next().value;
-    urgentMatrix.delete(next);
-    return startProxyMatrix(next);
-  }
-  return true;
-}
 
 /**
  * 出口的显示名（模块级，startProxyMatrix 和 panelModel 共用）。
@@ -1316,30 +1266,100 @@ function exitLabelOf(p) {
   return redactProxyText(p) || '（直连）';
 }
 
-function startProxyMatrix(proxy) {
-  if (!proxy || matrixRunning) {
-    return false;
+function allExitProbeTargets() {
+  const seen = new Set();
+  const out = [];
+  const add = (raw) => {
+    const p = String(raw || '').trim();
+    if (!p || seen.has(p)) return;
+    seen.add(p);
+    out.push(p);
+  };
+  try {
+    for (const r of (warpStatus().running || [])) if (r && r.proxy) add(r.proxy);
+  } catch { /* ignore */ }
+  try { for (const p of readBridgeProxies()) add(p); } catch { /* ignore */ }
+  return out;
+}
+
+const EXIT_LAST_PROBE_PATH = path.join(PLUGIN_DIR, '.exit-model-probe.json');
+function readExitLastProbe() {
+  try {
+    const d = JSON.parse(fs.readFileSync(EXIT_LAST_PROBE_PATH, 'utf8'));
+    return d && d.at ? d : null;
+  } catch { return null; }
+}
+let exitLastProbe = readExitLastProbe();
+
+/**
+ * EXIT_MODEL_PROBE_1TO1_V1：与账号池 probeOcAccountsAll 1:1 对照，
+ * 只是「额度来源」从账号 Key 换成出口 IP。
+ * 用当前站点模型串行测每条出口一次，进度/汇总/行状态全部照账号池口径。
+ */
+async function probeExitPoolAll(limit = 0) {
+  if (exitModelProbe.running) return null;
+  const site = readBridgeSite();
+  if (!site) return null;
+  const targets = allExitProbeTargets();
+  if (!targets.length) return null;
+  const model = String(site.model || '').trim() || DEFAULT_BRIDGE_MODELS[0];
+  const n = Number(limit) > 0 ? Math.min(Number(limit), targets.length) : targets.length;
+  const started = Date.now();
+  exitModelProbe.running = true;
+  exitModelProbe.done = 0;
+  exitModelProbe.total = n;
+  exitModelProbe.proxies = targets.length;
+  exitModelProbe.models = 1;
+  exitModelProbe.startedAt = started;
+  exitModelProbe.what = '';
+  const results = [];
+  try {
+    for (let i = 0; i < n; i += 1) {
+      if (i) await new Promise((r) => setTimeout(r, 700));
+      const proxy = targets[i];
+      const lab = exitLabelOf(proxy);
+      exitModelProbe.what = lab;
+      const t0 = Date.now();
+      const raw = await probeProxy(proxy, {
+        model,
+        baseUrl: site.baseUrl,
+        apiKey: site.apiKey,
+        timeoutMs: 12000,
+      }).catch(() => ({ ok: false, kind: 'network', ms: Date.now() - t0 }));
+      const kind = raw.ok ? 'usable' : (raw.kind === 'model' ? 'unavailable' : (raw.kind || 'unknown'));
+      const rec = {
+        ok: kind === 'usable',
+        kind,
+        ms: raw.ms || (Date.now() - t0),
+        at: Date.now(),
+        resetInMs: raw.resetInMs || 0,
+        detail: String(raw.detail || '').slice(0, 80),
+        model,
+      };
+      const cache = readProbeCache();
+      cache[proxy] = rec;
+      probeCache = cache;
+      writeProbeCache();
+      results.push({ proxy, kind });
+      exitModelProbe.done = results.length;
+    }
+  } finally {
+    exitModelProbe.running = false;
+    exitModelProbe.what = '';
   }
-  const models = DEFAULT_BRIDGE_MODELS;
-  matrixRunning = 'one';
-  const pxLabel = exitLabelOf(proxy);
-  lastMatrixRun = { at: Date.now(), done: 0, ok: 0, total: models.length, what: pxLabel, proxy };
-  (async () => {
-    let done = 0;
-    let ok = 0;
-    await probeOneProxyMatrix(proxy, models, 0, (c) => {
-      done += 1;
-      if (c.ok) ok += 1;
-      lastMatrixRun = { at: Date.now(), done, ok, total: models.length, what: pxLabel, proxy };
-    });
-    lastMatrixRun = { at: Date.now(), done, ok, total: models.length, what: pxLabel, proxy };
-    matrixRunning = '';
-    // MATRIX_CHAIN_V1：测完一条立即调度下一条（含 urgent 插队），
-    // 不等 autoProbeTick 的 15 秒心跳 —— 否则「点选后还显示后台补测中」
-    // 就是因为要等 tick 才轮到。
-    setTimeout(() => { try { autoProbeTick(); } catch { /* ignore */ } }, 80);
-  })().catch(() => { matrixRunning = ''; });
-  return true;
+  const stat = {
+    at: Date.now(),
+    total: results.length,
+    usable: results.filter((r) => r.kind === 'usable').length,
+    quota: results.filter((r) => r.kind === 'quota').length,
+    network: results.filter((r) => r.kind === 'network').length,
+    unavailable: results.filter((r) => r.kind === 'unavailable').length,
+    ms: Date.now() - started,
+    model,
+  };
+  exitLastProbe = stat;
+  try { fs.writeFileSync(EXIT_LAST_PROBE_PATH, JSON.stringify(stat, null, 1), 'utf8'); } catch { /* ignore */ }
+  return stat;
 }
 
 /**
@@ -1687,7 +1707,18 @@ async function verifyModelTextProxies(proxies, timeoutMs = 12000, concurrency = 
 // 还能出字；探不出来的当场剔掉，别把死出口塞进池子。
 async function verifyWarpWgModelText(exits) {
   const proxies = (exits || []).map((e) => `socks5://127.0.0.1:${Number(e.port)}`);
-  const rows = await verifyModelTextProxies(proxies, 15000, 8);
+  // NO_MODEL_QUOTA_BURN_V1：WireGuard 出口也只验连通；额度留给真实请求。
+  const rows = await Promise.all(proxies.map(async (proxy) => {
+    const r = await probeTunnelLive(proxy, { timeoutMs: 15000 });
+    return {
+      proxy,
+      ok: !!(r && r.ok),
+      text: false,
+      kind: (r && r.kind) || 'network',
+      detail: String((r && r.detail) || '').slice(0, 120),
+      ms: Number((r && r.ms) || 0),
+    };
+  }));
   return rows.filter((x) => x.ok);
 }
 
@@ -1714,7 +1745,7 @@ async function warpFallbackWireGuard(why) {
       try { stopWarpWgExits(); } catch { /* ignore */ }
       const wgWhy2 = String((wg && wg.lastError) || '').slice(0, 40);
       const whyShort = String(why || '').slice(0, 40);
-      const msg = `两种方式都不通：MASQUE 不通${whyShort ? `（${whyShort}）` : ''}；WireGuard 起了 ${wg.exits.length} 条但模型都没出字${wgWhy2 ? `（${wgWhy2}）` : ''}`;
+      const msg = `两种方式都不通：MASQUE 不通${whyShort ? `（${whyShort}）` : ''}；WireGuard 起了 ${wg.exits.length} 条但都连不上${wgWhy2 ? `（${wgWhy2}）` : ''}`;
       blog(`起通道：${msg}`);
       lastWarpRun = { at: Date.now(), ok: false, error: msg };
       return { toast: msg, refresh: true };
@@ -1727,15 +1758,13 @@ async function warpFallbackWireGuard(why) {
     try { mergeWarpIntoPool(); } catch { /* ignore */ }
     try { startWarpWgCycle(120000, { count: 8, standby: 4 }); } catch { /* ignore */ }
     const coloTip = wg.colos && wg.colos.length ? `，机房 ${wg.colos.join('/')}` : '';
-    const textN = good.filter((x) => x.text).length;
-    const textTip = textN === good.length ? '都能出字' : `${textN}/${good.length} 条明确出字`;
-    const msg = `MASQUE 不通，已自动改用 WireGuard：${good.length}/${wg.exits.length} 条模型能用（${textTip}）${coloTip}`;
+    const msg = `MASQUE 不通，已自动改用 WireGuard：${good.length}/${wg.exits.length} 条通道连通（未消耗模型额度）${coloTip}`;
     blog(`起通道：${msg}`);
     lastWarpRun = {
       at: Date.now(),
       ok: true,
-      text: `WireGuard ${good.length} 条通道能出字（${textTip}）`,
-      modelText: { text: textN, usable: good.length, total: wg.exits.length },
+      text: `WireGuard ${good.length} 条通道连通`,
+      connectivity: { usable: good.length, total: wg.exits.length },
     };
     return { toast: msg, refresh: true };
   }
@@ -1825,7 +1854,9 @@ async function runWarpExits(count, opts = {}) {
       lockAtEnd: true,
       // 两批共用同一个绝对截止时刻 —— 与界面的 pending 窗口同源，不再各说各话。
       deadlineAt: warpBudgetDeadline(),
-      probeExit: (proxy) => probeProxyText(proxy, { timeoutMs: 18000, requireText: true }),
+      // NO_MODEL_QUOTA_BURN_V1：启动验收只验隧道连通，绝不调用模型。
+      // 免费额度按出口 IP 的 /64 分桶，验一次就吃掉用户真正要用的那一份。
+      probeExit: (proxy) => probeTunnelLive(proxy, { timeoutMs: 12000 }),
       // LIVE_POOL_V1：每条隧道探活完成的瞬间就入池，不用等 20 条全抽完。
       // 用户要「点起通道那一刻起，出口池实时冒出出口 IP，无论连上没连上」。
       // 原来 mergeWarpIntoPool() 在 dualBatchSetup 整个返回后才执行，中间几十秒
@@ -1858,17 +1889,27 @@ async function runWarpExits(count, opts = {}) {
       },
     });
     const proxies = [...dual.active, ...dual.standby];
-    // EXIT_MODEL_TEXT_V1：起完通道，每条出口再用模型验一句「出字」——这是最终口径。
-    // 阶段② 已经探过一轮，但重抽循环会到点提前退出，留下的不一定都是 usable；
-    // 这里把「模型没出字」的出口当场停掉并从出口池摘掉，不占端口，只留真能出字的。
-    const verified = await verifyModelTextProxies(proxies, 12000, 8);
+    // NO_MODEL_QUOTA_BURN_V1：起完通道只验隧道连通，不再用真模型请求“验字”。
+    // 免费额度按出口 IP 的 /64 分桶，启动时验一次就吃掉用户真正要用的那一份；
+    // 实测 10:31 验字 10/10，10:32 用户请求 10 条全 FREE_USAGE_LIMIT。
+    const verified = await Promise.all(proxies.map(async (proxy) => {
+      const r = await probeTunnelLive(proxy, { timeoutMs: 12000 });
+      return {
+        proxy,
+        ok: !!(r && r.ok),
+        text: false,
+        kind: (r && r.kind) || 'network',
+        detail: String((r && r.detail) || '').slice(0, 120),
+        ms: Number((r && r.ms) || 0),
+      };
+    }));
     const goodSet = new Set(verified.filter((x) => x.ok).map((x) => x.proxy));
     const goodProxies = proxies.filter((proxy) => goodSet.has(proxy));
     const badProxies = proxies.filter((proxy) => !goodSet.has(proxy));
     const beforeBatches = (() => { try { return readBatches(); } catch { return null; } })();
     for (const row of verified) {
       if (!row.ok) {
-        blog(`模型没出字：${row.proxy}（${row.kind}${row.detail ? ` · ${row.detail}` : ''}）`.slice(0, 200));
+        blog(`通道连不上：${row.proxy}（${row.kind}${row.detail ? ` · ${row.detail}` : ''}）`.slice(0, 200));
       }
     }
     for (const proxy of badProxies) {
@@ -1901,7 +1942,6 @@ async function runWarpExits(count, opts = {}) {
         if (keep.length !== cur.length) writeBridgeProxies(keep);
       } catch { /* ignore */ }
     }
-    const textN = verified.filter((x) => x.ok && x.text).length;
     lastWarpRun = {
       at: Date.now(),
       started: goodProxies.map((proxy) => ({ proxy, ready: true, port: Number(String(proxy).split(':').pop()) })),
@@ -1910,17 +1950,17 @@ async function runWarpExits(count, opts = {}) {
         active: dual.active.filter((p) => goodSet.has(p)),
         standby: dual.standby.filter((p) => goodSet.has(p)),
       },
-      modelText: { text: textN, usable: goodProxies.length, total: proxies.length },
+      connectivity: { usable: goodProxies.length, total: proxies.length },
     };
     if (!goodProxies.length) {
-      const whyTxt = `抽到 ${proxies.length} 条通道，模型出字 0/${proxies.length} 条`;
+      const whyTxt = `抽到 ${proxies.length} 条通道，连通 0/${proxies.length} 条`;
       blog(`起通道：${whyTxt}，本轮不成立`);
       lastWarpRun.error = `${whyTxt}，全部停掉`;
       return null;
     }
-    blog(`起通道：模型验字 ${goodProxies.length}/${proxies.length} 条能用（${textN} 条明确出字）`);
+    blog(`起通道：通道连通 ${goodProxies.length}/${proxies.length} 条（未消耗模型额度）`);
     lastWarpRun.ok = true;
-    lastWarpRun.text = `${goodProxies.length} 条通道能出字`;
+    lastWarpRun.text = `${goodProxies.length} 条通道连通`;
     return lastWarpRun.started;
   } catch (err) {
     // 错误文案要能带完「先关掉 VPN 再试」这类关键提示，别截在 80 字。
@@ -2119,11 +2159,10 @@ function warpPanelText() {
     if (lastWarpRun && lastWarpRun.ok && lastWarpRun.at && Date.now() - lastWarpRun.at < 60000) {
       tail += ' · 刚配置完成';
     }
-    // EXIT_MODEL_TEXT_V1：把「出口模型的验字结果」摆到顶部状态里（60 秒内），
-    // 用户不用翻日志就能看到起通道后到底几条模型真出了字。
-    if (lastWarpRun && lastWarpRun.modelText && lastWarpRun.at && Date.now() - lastWarpRun.at < 60000) {
-      const mt = lastWarpRun.modelText;
-      tail += ` · 模型出字 ${mt.text}/${mt.usable}`;
+    // NO_MODEL_QUOTA_BURN_V1：顶部只报通道连通结果，不再报“模型出字”。
+    if (lastWarpRun && lastWarpRun.connectivity && lastWarpRun.at && Date.now() - lastWarpRun.at < 60000) {
+      const ct = lastWarpRun.connectivity;
+      tail += ` · 通道连通 ${ct.usable}/${ct.total}`;
     }
     // 头部只放结论：几条通道 + 几个额度桶 + 账号余量；下面两行才是哪几条 IP。
     //
@@ -2336,6 +2375,7 @@ function panelModel() {
     poolVersion, probeVersion, matrixVersion, pinned, poolFingerprint,
     matrixRunning, lastMatrixRun ? lastMatrixRun.at : 0, lastMatrixRun ? lastMatrixRun.done : 0,
     autoSweepRunning, lastAutoSweep ? lastAutoSweep.at : 0,
+    exitModelProbe.running, exitModelProbe.done, exitLastProbe ? exitLastProbe.at : 0,
     lastUsed ? lastUsed.at : 0,
     // BATCH_DISPLAY_V1：A/B 换批、B 批补进来时都要重算，否则行还停在上一个批。
     batches.active ? batches.active.at : 0,
@@ -2415,6 +2455,7 @@ function panelModel() {
   const usableCount = allStates.filter((x) => x === 'usable').length;
   const quotaCount = allStates.filter((x) => x === 'quota' || x === 'down').length;
   const deadCount = allStates.filter((x) => x === 'dead').length;
+  const downCount = allStates.filter((x) => x === 'down').length;
   const unknownCount = allStates.filter((x) => x === 'unknown' || x === 'tunnel').length;
 
   const ordered = orderedProxies();
@@ -2435,7 +2476,8 @@ function panelModel() {
     const detail = [];
     // 只认新鲜的真发探活记录（freshRec）；旧缓存和无 kind 的条目一律忽略。
     const rec = freshRec(p);
-    const sub = `${STATE_TEXT[st]}${detail.length ? ' · ' + detail.join(' ') : ''}`;
+    const leftMs = rec && rec.resetInMs ? (Number(rec.at || 0) + Number(rec.resetInMs) - Date.now()) : 0;
+    const sub = `${STATE_TEXT[st]}${rec && rec.ms ? ' · ' + rec.ms + 'ms' : ''}${leftMs > 0 ? ' · ' + Math.max(1, Math.round(leftMs / 60000)) + ' 分钟重置' : ''}`;
     // LAST_PROXY_V1：真正跑通的那条打上「上次用它」，和「钉住」区分开——
     // 钉住是用户的意愿，这里显示的是上一次请求实际走了谁（m09516）。
     // PIN_AS_CHECK_V1（m17290）：用户说「我点哪个，他那个对勾就打哪个就表示正在用，
@@ -2493,66 +2535,46 @@ function panelModel() {
       tone: st === 'usable' ? 'good' : (isPinned ? 'warn' : STATE_TONE[st]),
       title: `${mark}${label}`,
       subtitle: `${sub}${segTail}${tail}`,
-      // TRAILING_N12_V1：出口池每行右侧要能看到模型测试进度，不能只等测完才显示。
-      // 三种状态：
-      //   测完且新鲜可用 → 「能用 N/12」
-      //   测完且全失败（quota/unavailable/network）→ 「0/12」
-      //   还没测 / 记录过期 → 「测模型…」（提示需重测，而非空白）
-      // TRAILING_STALE_FIX：之前只要 measured>=12 就无条件显示「能用 N/12」，
-      // 但 ok 只统计 30 分钟内的新鲜成功 —— 旧的成功记录过期后 ok 归 0，
-      // 就变成「0/12」，让用户误以为额度耗尽。其实只是记录过期，点一下重测
-      // 又会恢复成「能用 N/12」。现在把「ok=0 但有 stale（过期成功）」的情况
-      // 判成「测模型…」，不再误报 0/12。
+      // 与账号池行尾徽标 1:1：在用 / 可用 / 额度 / 不通 / 模型不可用 / 未测。
       trailing: (() => {
-        if (m.measured >= models.length) {
-          if (m.ok > 0) return `能用 ${m.ok}/${models.length}`;
-          if (m.stale > 0) return '测模型…';   // 有过期成功记录，重测才知道真相
-          return `0/${models.length}`;          // 真的全失败，才显示 0/12
-        }
-        if (st === 'usable') return '测模型…';
-        return '';
+        const kind = String(rec ? rec.kind : '');
+        const okKind = kind === 'usable' || kind === 'ok' || st === 'usable';
+        if (isPinned) return '在用';
+        if (okKind) return '可用';
+        if (kind === 'quota' || st === 'quota') return '额度';
+        if (kind === 'network' || st === 'dead') return '不通';
+        if (kind === 'unavailable' || kind === 'model' || kind === 'blocked' || st === 'down') return '模型不可用';
+        return '未测';
       })(),
       action: { id: 'pinProxy', args: { value: p } },
     };
   });
 
-  const modelRows = !modelTarget ? [] : models.map((m) => {
-    const c = cellOf(modelTarget, m);
-    const kind = c ? c.kind : '';
-    // 同样只答能不能用（m11230）。
-    const badge = !c ? '· 还没测' : (c.ok ? `✅ 能用 ${c.ms}ms` : '✗ 不能用');
-    return {
-      tone: !c ? 'muted' : (c.ok ? 'good' : (kind === 'quota' ? 'warn' : (kind === 'network' ? 'bad' : 'warn'))),
-      title: short(m),
-      subtitle: badge,
-      trailing: c && c.ok ? `${c.ms}ms` : '',
-      action: { id: 'matrixProbeCell', args: { value: `${modelTarget}\n${m}` } },
-    };
-  });
-
-  const tStat = modelTarget ? modelStat(modelTarget) : { measured: 0, ok: 0 };
   const out = {
     ps,
     modelTarget,
     items,
-    modelRows,
     // MATRIX_PROGRESS_SILENT_V1：只有「正在测 modelTarget 这条」时才显示进度数字，
-    // 后台轮转补测其它出口时保持静默 —— 否则进度条 0→12→0→12 循环跳动，
-    // 用户以为在重测同一条。出口池每行的 N/12 照常由后台轮转喂数据。
-    matrixProgress: (() => {
-      if (!matrixRunning) return '';
-      const cur = lastMatrixRun && lastMatrixRun.proxy;
-      const isTarget = !modelTarget || cur === modelTarget;
-      if (!isTarget) return '后台补测中…';
-      return lastMatrixRun && lastMatrixRun.total
-        ? `测模型中 ${lastMatrixRun.done}/${lastMatrixRun.total} · ${lastMatrixRun.what || '某条出口'}`
-        : '测模型中…';
+    // 与账号池一致：只有手动测试运行时才显示进度，没有任何后台补测提示。
+    matrixProgress: exitModelProbe.running
+      ? `正在测试模型 ${exitModelProbe.done}/${exitModelProbe.total}${exitModelProbe.what ? ' · ' + exitModelProbe.what : ''}`
+      : '',
+    summary: (() => {
+      if (!ps.length) return '还没有出口，先起通道或添加出口';
+      const prog = exitModelProbe.running
+        ? `正在测试出口 ${exitModelProbe.done}/${exitModelProbe.total}（后台跑，不占界面等待） · `
+        : '';
+      // EXIT_SUMMARY_LIVE_V1：顶部汇总直接按当前每条出口的状态算，
+      // 不再引用可能已过期的「上次全量测试」快照（旧池子 21 条的快照
+      // 会写成「15 条额度用完、1 条不通」，而下面 20 条明明都是可用）。
+      const extra = [];
+      if (quotaCount - downCount > 0) extra.push(`${quotaCount - downCount} 条额度用完`);
+      if (deadCount) extra.push(`${deadCount} 条不通`);
+      if (downCount) extra.push(`${downCount} 条模型不可用`);
+      if (unknownCount) extra.push(`${unknownCount} 条未测`);
+      return prog + `共 ${ps.length} 条出口，当前 ${usableCount} 条可用` + (extra.length ? '（' + extra.join('，') + '）' : '');
     })(),
-    summary: ps.length
-      ? [`能用 ${usableCount}`, `不能用 ${ps.length - usableCount - unknownCount}`, unknownCount ? `还没测 ${unknownCount}` : '']
-        .filter(Boolean).join(' · ') + `（共 ${ps.length}）`
-      : '还没配出口（桥接不走本机直连）',
-    summaryTone: usableCount ? 'good' : (quotaCount || deadCount ? 'warn' : 'info'),
+    summaryTone: exitModelProbe.running ? 'info' : (usableCount ? 'good' : (quotaCount || deadCount ? 'warn' : 'info')),
     // 显示层夹到 50（list 组件上限），但要让用户知道「设了更多、只是没渲染」。
     pageText: (() => {
       const want = PROXY_PAGE_SIZE();
@@ -2573,9 +2595,6 @@ function panelModel() {
       return `上次筛：删 ${lastAutoSweep.dead + lastAutoSweep.modelDead} 个，现有 ${lastAutoSweep.usable}/${AUTO_SWEEP_KEEP()} 可用`
         + (lastAutoSweep.globalSkip ? `（${lastAutoSweep.globalSkip} 个不能用，没删）` : '');
     })(),
-    modelHeadText: modelTarget
-      ? `出口 ${exitLabelOf(modelTarget)} ｜ ${tStat.ok ? '能用' : '不能用'}`
-      : '点上面任意一条出口，查看它的模型状态',
     // LAST_PROXY_V1：把「上一轮真的用了哪个出口 + 哪个模型」摊开给用户看（m09516）。
     usedText: lastUsed
       ? `上次实际使用：${lastUsed.proxy ? exitLabelOf(lastUsed.proxy) : '（已删除的出口）'}`
@@ -3939,7 +3958,7 @@ function registerExitApi(ctx) {
             const t0 = Date.now();
             let kind = 'network'; let ms = 0; let resetInMs = 0; let detail = '';
             try {
-              const pr = await probeProxy(proxy, { timeoutMs: 18000 });
+              const pr = await probeTunnelLive(proxy, { timeoutMs: 18000 });
               kind = pr && pr.kind ? pr.kind : 'network';
               ms = (pr && pr.ms) || 0;
               resetInMs = (pr && pr.resetInMs) || 0;
@@ -3970,7 +3989,7 @@ function registerExitApi(ctx) {
         try {
           const r = await runtimeRedrawExit({
             port,
-            probeExit: (px) => probeProxy(px, { timeoutMs: 10000 }),
+            probeExit: (px) => probeTunnelLive(px, { timeoutMs: 10000 }),
             swapLimit: 10,
             waitMs: 12000,
           });
@@ -5312,6 +5331,39 @@ function registerBridgeProxy(ctx) {
 }
 
 /**
+ * PHONE_PROXY_AUTOSTART_V1：手机出口代理（100.73.16.104:7890）随引擎自启。
+ *
+ * WSL 里的 DSH superagent 通过它出网；引擎重启后它若不在，远端模型请求会全部超时。
+ * 这里只负责拉起，不杀旧进程：手动启动或上一代引擎留下的实例照常复用。
+ * Tailscale 还没拿到 100.73.16.104 时脚本会绑定失败退出，常驻心跳会继续补拉。
+ */
+let phoneProxyLastAttempt = 0;
+function ensurePhoneProxy() {
+  try {
+    const script = '/root/workspace/phone-proxy.py';
+    if (!fs.existsSync(script)) return;
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const parts = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8').split('\0').filter(Boolean);
+        if (/python/.test(path.basename(parts[0] || '')) && parts.some((p) => String(p).endsWith('phone-proxy.py'))) return;
+      } catch { /* 进程可能瞬间退出 */ }
+    }
+    const now = Date.now();
+    if (now - phoneProxyLastAttempt < 30000) return;
+    phoneProxyLastAttempt = now;
+    const out = fs.openSync('/tmp/phone-proxy.out', 'a');
+    const ch = spawn('python3', [script], { detached: true, stdio: ['ignore', out, out], env: { ...process.env } });
+    ch.on('error', () => {});
+    ch.unref();
+    try { console.log(`[eagent] phone-proxy: 启动 pid=${ch.pid}`); } catch { /* ignore */ }
+    try { if (typeof pushLog === 'function') pushLog(`phone-proxy: 出口代理已启动 pid=${ch.pid} (100.73.16.104:7890)`); } catch { /* ignore */ }
+  } catch (e) {
+    try { console.log(`[eagent] phone-proxy: 启动失败 ${String((e && e.message) || e).slice(0, 120)}`); } catch { /* ignore */ }
+  }
+}
+
+/**
  * OC2API_WATCHDOG_AUTOSTART_V1：把本机 opencode2api（127.0.0.1:8080）的看护进程拉起来。
  *
  * 它是 eagent bridge 站点唯一的出海口：进程一没，eagent 就报
@@ -5380,32 +5432,6 @@ function ensureOc2apiWatchdog() {
   }
 }
 
-/**
- * EXIT_POOL_DAEMON_V1：VPN Gate 出口池的定时刷新（每 20 分钟）。
- * 节点是志愿者线路，会成批失效；只有「定期重探 + 当场验证 + 失败回滚」
- * 才能让备用出口长期保持「有几条能出字」，而不是一次性写死后全变死链。
- */
-function ensureExitPoolDaemon() {
-  try {
-    if (process.platform === 'win32') return;
-    const script = path.join(here, 'scripts', 'exit-pool-daemon.mjs');
-    if (!fs.existsSync(script)) return;
-    for (const d of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(d)) continue;
-      try {
-        const parts = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8').split('\0').filter(Boolean);
-        if (parts.length === 2 && parts[0] === 'node' && parts[1].endsWith('exit-pool-daemon.mjs')) return;
-      } catch { /* 进程可能瞬断 */ }
-    }
-    const out = fs.openSync(path.join(here, '.warp', 'vpngate', 'daemon.out'), 'a');
-    const ch = spawn('node', [script], { detached: true, stdio: ['ignore', out, out], env: { ...process.env } });
-    ch.unref();
-    pushLog(`vpngate: 出口池定时刷新已启动 pid=${ch.pid}`);
-  } catch (e) {
-    try { pushLog(`vpngate: 定时刷新启动失败 ${String((e && e.message) || e).slice(0, 80)}`); } catch { /* ignore */ }
-  }
-}
-
 function ensureExitPoolOpenAiServer() {
   try {
     const script = path.join(here, 'scripts', 'exit-pool-openai-server.mjs');
@@ -5451,11 +5477,53 @@ function ensureAetherTunnel() {
     ch.unref();
   } catch { /* ignore */ }
 }
+/**
+ * EASYTIER_AUTOSTART_V1：手机无 TUN 接入 EasyTier，127.0.0.1:23022 → WSL 22022。
+ * 守护脚本自己循环拉起 easytier-core；这里只保证守护进程存在，不杀旧进程。
+ */
+let easyTierLastAttempt = 0;
+function ensureEasyTier() {
+  try {
+    const dir = '/root/workspace/easytier';
+    const script = dir + '/phone-watch.sh';
+    if (!fs.existsSync(script)) return;
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      try {
+        const parts = fs.readFileSync('/proc/' + d + '/cmdline', 'utf8').split('\0').filter(Boolean);
+        if (parts.some((p) => String(p).endsWith('/easytier/phone-watch.sh'))) return;
+      } catch { /* 进程可能瞬间退出 */ }
+    }
+    const now = Date.now();
+    if (now - easyTierLastAttempt < 30000) return;
+    easyTierLastAttempt = now;
+    fs.mkdirSync(dir + '/logs', { recursive: true });
+    const out = fs.openSync(dir + '/logs/watch.out', 'a');
+    const ch = spawn('bash', [script], { detached: true, stdio: ['ignore', out, out], env: { ...process.env } });
+    ch.on('error', () => {});
+    ch.unref();
+    try { console.log(`[eagent] easytier: 启动 pid=${ch.pid}`); } catch { /* ignore */ }
+    try { if (typeof pushLog === 'function') pushLog(`easytier: 直连隧道已启动 pid=${ch.pid}`); } catch { /* ignore */ }
+  } catch (e) {
+    try { console.log(`[eagent] easytier: 启动失败 ${String((e && e.message) || e).slice(0, 120)}`); } catch { /* ignore */ }
+  }
+}
 
 export function apply(ctx, config) {
   try {
+  // PHONE_PROXY_AUTOSTART_V1：出口代理先起，WSL 侧出网依赖它；绑定失败时心跳继续补
+  ensurePhoneProxy();
+  // EASYTIER_AUTOSTART_V1：手机无 TUN 直连隧道，端口 23022 → WSL 22022
+  ensureEasyTier();
   // 0) 本机 opencode2api 看护（bridge 站点的出海口，死了整轮就 Connection refused）
   ensureOc2apiWatchdog();
+  // CORE_PROVIDERS_AUTO_V1：新 profile 自动补 eagent-pool / opencode-pool 两个
+  // llm-pi-ai provider 与对应凭据，缺什么补什么，已有内容不动。
+  try { ensureCoreCredentials(); } catch { /* ignore */ }
+  try { syncCoreProviders(); } catch { /* ignore */ }
+  if (globalThis.__eagentOcSyncTimer) clearInterval(globalThis.__eagentOcSyncTimer);
+  globalThis.__eagentOcSyncTimer = setInterval(() => { try { syncOcActiveFromGateway(); } catch {} }, 2000);
+  globalThis.__eagentOcSyncTimer.unref?.();
   // RELAY_PICKER_V1：启动时把中转站模型镜像进 llm-pi-ai（写 cordis.patch.yml），
   // 保证选择器里的「EAgent 中转站」跟 config.yaml 不漂移；幂等，内容没变不写盘。
   try { syncRelayProvider(); } catch { /* ignore */ }
@@ -5465,7 +5533,6 @@ export function apply(ctx, config) {
     if (r && r.ok && r.started) try { relayModelsCache.at = 0; relayPingAsync(); } catch { /* ignore */ }
   }).catch(() => {});
     ensureAetherTunnel();
-    ensureExitPoolDaemon();
     ensureExitPoolOpenAiServer();
     // OC_AUTOPROBE_ON_BOOT_V1：引擎/App 每次重启都把这批邮箱账号实测一遍，免得面板一直挂着旧的「额度」结论。
     setTimeout(() => { probeOcAccountsAll(1).catch(() => {}); }, 25000).unref?.();
@@ -5542,6 +5609,8 @@ export function apply(ctx, config) {
         // 没有 <env> 代理代码；这里每 15 秒确认一次，保证代理始终在跑。
         try { ensureOc2apiWatchdog(); } catch (e) { swallow(e, 'index.js:watchdog-resident'); }
         try { ensureExitPoolOpenAiServer(); } catch (e) { swallow(e, 'index.js:exit-pool-openai'); }
+        try { ensurePhoneProxy(); } catch (e) { swallow(e, 'index.js:phone-proxy'); }
+        try { ensureEasyTier(); } catch (e) { swallow(e, 'index.js:easytier'); }
         try { autoProbeTick(); } catch (e) { swallow(e, 'index.js:2920'); }
         running = false;
       };
@@ -5844,6 +5913,466 @@ function startOpencodeInstall() {
 }
 
 
+/* SETUP_ALL_V1：面板「一键配置（全部组件）」。
+ * 原来的「一键配置」只配 WARP 通道；这里补齐整个插件依赖的其它项目：
+ * OpenCode CLI、opencode2api（8080/8082）、CLIProxyAPI（8317）、gembridge（8320）、
+ * aether（17951）、WARP/usque 通道、出口池端点 8790 和桥接 8788（不含 VPN Gate）。
+ * 每一步先检查已存在/已在跑就跳过，重复点不会重复下载或重启服务。 */
+let setupAllRunning = false;
+let setupAllProgress = '';
+let setupAllLast = null;
+
+function setupAllNote(line) {
+  try { pushLog('[一键配置] ' + line); } catch { /* ignore */ }
+}
+
+function setupPlatformInfo() {
+  const osName = process.platform === 'linux' ? 'linux' : (process.platform === 'darwin' ? 'darwin' : '');
+  const arch = process.arch === 'arm64' ? 'arm64' : (process.arch === 'x64' ? 'amd64' : '');
+  const cpaArch = arch === 'arm64' ? 'aarch64' : 'amd64';
+  return { osName, arch, cpaArch };
+}
+
+async function setupCurlText(url, timeoutMs = 20000) {
+  try {
+    const r = await runChild('curl', ['-fsSL', '--connect-timeout', '8', '-m', String(Math.max(3, Math.ceil(timeoutMs / 1000))), url], timeoutMs + 5000);
+    return r && r.ok ? String(r.out || '') : '';
+  } catch { return ''; }
+}
+
+function setupMirrorUrls(url) {
+  return ['https://ghproxy.net/' + url, url, 'https://gh-proxy.com/' + url, 'https://github.moeyy.xyz/' + url];
+}
+
+async function setupDownload(urls, out, timeoutMs = 420000) {
+  const sec = Math.max(30, Math.ceil(timeoutMs / 1000));
+  const tried = [];
+  for (const u of urls) {
+    try {
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      const r = await runChild('curl', ['-4', '-fsSL', '--retry', '1', '--connect-timeout', '10', '-m', String(sec), '-o', out, u], timeoutMs + 10000);
+      if (r && r.ok) {
+        let size = 0;
+        try { size = fs.statSync(out).size; } catch { size = 0; }
+        if (size > 50000) return { ok: true, url: u, bytes: size };
+        tried.push('文件太小 ' + size);
+      } else tried.push('失败 ' + u);
+    } catch (e) { tried.push(String((e && e.message) || e).slice(0, 60)); }
+  }
+  return { ok: false, tried };
+}
+
+async function setupGithubAsset(repo, test, fallbacks = []) {
+  const raw = await setupCurlText('https://api.github.com/repos/' + repo + '/releases/latest');
+  if (raw) {
+    try {
+      const j = JSON.parse(raw);
+      const hit = (j.assets || []).find((a) => test(String((a && a.name) || '')));
+      if (hit && hit.browser_download_url) return hit.browser_download_url;
+    } catch { /* ignore */ }
+  }
+  const n = fallbacks[0];
+  return n ? 'https://github.com/' + repo + '/releases/latest/download/' + n : '';
+}
+
+async function setupExtract(file, outDir) {
+  try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  fs.mkdirSync(outDir, { recursive: true });
+  if (/\.zip$/i.test(file)) {
+    let r = await runChild('unzip', ['-oq', file, '-d', outDir], 120000);
+    if (!r.ok) r = await runChild('python3', ['-c', 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', file, outDir], 120000);
+    return r.ok;
+  }
+  let r = await runChild('tar', ['-xzf', file, '-C', outDir], 180000);
+  if (!r.ok) r = await runChild('python3', ['-c', 'import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2])', file, outDir], 180000);
+  return r.ok;
+}
+
+function setupFindBinary(dir, re, minSize = 500000) {
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop();
+    let ents = [];
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) { stack.push(full); continue; }
+      if (!e.isFile() || !re.test(e.name)) continue;
+      try { if (fs.statSync(full).size >= minSize) return full; } catch { /* ignore */ }
+    }
+  }
+  return '';
+}
+
+async function setupWaitPort(port, ms = 12000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    if (await probe(port, 600)) return true;
+    if (Date.now() >= end) return false;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
+function setupSpawnBg(command, args, cwd, logPath) {
+  let fd = 'ignore';
+  try { fd = fs.openSync(logPath, 'a'); } catch { fd = 'ignore'; }
+  try {
+    const ch = spawn(command, args, { cwd, detached: true, stdio: ['ignore', fd, fd], env: { ...process.env } });
+    ch.unref();
+    return ch.pid || 0;
+  } catch { return 0; }
+  finally { if (typeof fd === 'number') { try { fs.closeSync(fd); } catch { /* ignore */ } } }
+}
+
+async function setupRunOpencode() {
+  let bin = opencodeBinary();
+  if (!bin) {
+    setupAllProgress = '安装 OpenCode CLI…';
+    const r = await installOpencodeCli();
+    if (!r || !r.ok) return { ok: false, text: (r && r.message) || '安装失败' };
+    bin = opencodeBinary();
+  }
+  if (!bin) return { ok: false, text: '找不到 opencode 可执行文件' };
+  ensureOpencodeConfig();
+  patchOpencodeSite(bin);
+  const v = opencodeVersion(bin);
+  return { ok: true, text: 'OpenCode' + (v ? ' v' + v : '') };
+}
+
+async function setupRunOc2api() {
+  const { osName, arch } = setupPlatformInfo();
+  if (!osName || !arch) return { ok: false, text: '不支持的平台 ' + process.platform + '/' + process.arch };
+  const bin = path.join(PLUGIN_DIR, 'bin', 'opencode2api');
+  const cfg = path.join(PLUGIN_DIR, 'bin', 'opencode2api-config.json');
+  let need = true;
+  try { need = !(fs.existsSync(bin) && fs.statSync(bin).size > 1000000); } catch { need = true; }
+  if (need) {
+    setupAllProgress = '下载 opencode2api…';
+    const url = await setupGithubAsset('jasonxu114514/opencode2api',
+      (n) => new RegExp('^opencode2api_.*' + osName + '_' + arch + '\\.(tar\\.gz|zip)$', 'i').test(n),
+      ['opencode2api_v1.5.2_' + osName + '_' + arch + '.tar.gz']);
+    if (!url) return { ok: false, text: 'GitHub 上找不到 ' + osName + '-' + arch + ' 的发布包' };
+    const tmp = '/tmp/eagent-opencode2api' + (/\.zip$/i.test(url) ? '.zip' : '.tar.gz');
+    const dl = await setupDownload(setupMirrorUrls(url), tmp);
+    if (!dl.ok) return { ok: false, text: '下载失败' };
+    const outDir = '/tmp/eagent-opencode2api-out';
+    if (!(await setupExtract(tmp, outDir))) return { ok: false, text: '解压失败' };
+    const exe = setupFindBinary(outDir, /opencode2api/i, 1000000);
+    if (!exe) return { ok: false, text: '压缩包里没有 opencode2api' };
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.copyFileSync(exe, bin);
+    fs.chmodSync(bin, 0o755);
+    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+  if (!fs.existsSync(cfg)) {
+    fs.mkdirSync(path.dirname(cfg), { recursive: true });
+    fs.writeFileSync(cfg, JSON.stringify({
+      listen: '127.0.0.1:8080',
+      server_keys: ['local-test-key-2026', 'public'],
+      zen_keys: [],
+      go_keys: [],
+      anonymous: true,
+      warp: false,
+      proxies: [],
+      rotation: { enabled: false },
+    }, null, 2) + '\n');
+  }
+  ensureOc2apiWatchdog();
+  setupAllProgress = '等待 opencode2api（8080 / 8082）…';
+  const up = await setupWaitPort(8080, 20000);
+  const envUp = await setupWaitPort(8082, 12000);
+  let warn = '';
+  try {
+    const c = JSON.parse(fs.readFileSync(cfg, 'utf8'));
+    const nk = (Array.isArray(c.zen_keys) ? c.zen_keys.length : 0) + (Array.isArray(c.go_keys) ? c.go_keys.length : 0);
+    if (!nk) warn = '；上游 Key 为空';
+  } catch { /* ignore */ }
+  return { ok: up && envUp, text: '8080' + (up ? '✓' : '✗') + ' · 8082' + (envUp ? '✓' : '✗') + warn };
+}
+
+function setupReadCpaPort(cfg) {
+  try {
+    const text = fs.readFileSync(cfg, 'utf8');
+    const block = /^server:\s*\n((?:[ \t]+.*\n?)*)/m.exec(text);
+    const m = block && /^[ \t]+port:\s*"?(\d{2,5})"?/m.exec(block[1]);
+    return m ? Number(m[1]) : 8317;
+  } catch { return 8317; }
+}
+
+async function setupRunCpa() {
+  const { osName, cpaArch } = setupPlatformInfo();
+  const dir = process.env.EAGENT_CPA_DIR || path.join(os.homedir(), 'workspace', 'cpa');
+  const bin = path.join(dir, 'cli-proxy-api');
+  const cfg = path.join(dir, 'config.yaml');
+  let need = true;
+  try { need = !(fs.existsSync(bin) && fs.statSync(bin).size > 5000000); } catch { need = true; }
+  if (need) {
+    if (!osName) return { ok: false, text: '不支持的平台' };
+    setupAllProgress = '下载 CLIProxyAPI…';
+    const url = await setupGithubAsset('router-for-me/CLIProxyAPI',
+      (n) => new RegExp('^CLIProxyAPI_.*' + osName + '_' + cpaArch + '\\.tar\\.gz$', 'i').test(n) && !/no-plugin/i.test(n),
+      ['CLIProxyAPI_8.1.43_' + osName + '_' + cpaArch + '.tar.gz']);
+    if (!url) return { ok: false, text: 'GitHub 上找不到 CLIProxyAPI 发布包' };
+    const tmp = '/tmp/eagent-cpa.tar.gz';
+    const dl = await setupDownload(setupMirrorUrls(url), tmp);
+    if (!dl.ok) return { ok: false, text: '下载失败' };
+    const outDir = '/tmp/eagent-cpa-out';
+    if (!(await setupExtract(tmp, outDir))) return { ok: false, text: '解压失败' };
+    const exe = setupFindBinary(outDir, /^cli-proxy-api$/i, 5000000);
+    if (!exe) return { ok: false, text: '压缩包里没有 cli-proxy-api' };
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(exe, bin);
+    fs.chmodSync(bin, 0o755);
+    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+  fs.mkdirSync(path.join(dir, 'auths'), { recursive: true });
+  if (!fs.existsSync(cfg)) {
+    fs.writeFileSync(cfg, [
+      'config-version: 8',
+      'server:',
+      '  host: "127.0.0.1"',
+      '  port: 8317',
+      'access:',
+      '  api-keys:',
+      '    - "sk-phone-cpa-2026"',
+      'oauth:',
+      '  auth-dir: "' + path.join(dir, 'auths') + '"',
+      'api-keys: {}',
+      '',
+    ].join('\n'));
+  }
+  const port = setupReadCpaPort(cfg);
+  if (!(await probe(port, 600))) {
+    setupAllProgress = '启动 CLIProxyAPI（' + port + '）…';
+    setupSpawnBg(bin, ['-config', path.basename(cfg)], dir, path.join(dir, 'server.log'));
+  }
+  const up = await setupWaitPort(port, 15000);
+  return { ok: up, text: up ? port + ' 在线' : port + ' 未起（看 ' + dir + '/server.log）' };
+}
+
+async function setupRunGembridge() {
+  const dir = process.env.EAGENT_GEMBRIDGE_DIR || path.join(os.homedir(), 'opt', 'gembridge');
+  const target = path.join(dir, 'bridge.mjs');
+  fs.mkdirSync(dir, { recursive: true });
+  if (!fs.existsSync(target)) {
+    const src = path.join(PLUGIN_DIR, 'scripts', 'gembridge-bridge.mjs');
+    if (!fs.existsSync(src)) return { ok: false, text: '缺 bridge.mjs（应随插件 scripts/gembridge-bridge.mjs）' };
+    fs.copyFileSync(src, target);
+  }
+  let up = await probe(8320, 600);
+  if (!up) {
+    setupAllProgress = '启动 gembridge（8320）…';
+    setupSpawnBg(process.execPath || 'node', [target], dir, path.join(dir, 'bridge.log'));
+    up = await setupWaitPort(8320, 10000);
+  }
+  return { ok: up, text: up ? '8320 在线' : '8320 未起' };
+}
+
+async function setupRunAether() {
+  const { osName, arch } = setupPlatformInfo();
+  const dir = process.env.EAGENT_AETHER_DIR || path.join(os.homedir(), 'opt', 'aether');
+  const bin = path.join(dir, 'aether');
+  let need = true;
+  try { need = !(fs.existsSync(bin) && fs.statSync(bin).size > 5000000); } catch { need = true; }
+  if (need) {
+    if (!osName || !arch) return { ok: false, text: '不支持的平台 ' + process.platform + '/' + process.arch };
+    const cands = osName === 'darwin'
+      ? [arch === 'arm64' ? 'aether-macos-arm64.tar.gz' : 'aether-macos-x86_64.tar.gz']
+      : (arch === 'arm64'
+        ? ['aether-linux-arm64.tar.gz', 'aether-linux-aarch64-musl.tar.gz']
+        : ['aether-linux-x86_64.tar.gz']);
+    setupAllProgress = '下载 aether…';
+    const url = await setupGithubAsset('CluvexStudio/Aether', (n) => cands.includes(n), cands);
+    if (!url) return { ok: false, text: 'GitHub 上找不到 aether 发布包' };
+    const tmp = '/tmp/eagent-aether.tar.gz';
+    const dl = await setupDownload(setupMirrorUrls(url), tmp, 300000);
+    if (!dl.ok) return { ok: false, text: 'aether 下载失败' };
+    const outDir = '/tmp/eagent-aether-out';
+    if (!(await setupExtract(tmp, outDir))) return { ok: false, text: 'aether 解压失败' };
+    const exe = setupFindBinary(outDir, /^aether$/i, 5000000);
+    if (!exe) return { ok: false, text: '压缩包里没有 aether 可执行文件' };
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(exe, bin);
+    fs.chmodSync(bin, 0o755);
+    try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+  try {
+    const binDir = path.join(os.homedir(), 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    for (const name of ['aether-ctl', 'aether-ensure', 'aether-watch']) {
+      const dst = path.join(binDir, name);
+      if (fs.existsSync(dst)) continue;
+      const src = path.join(PLUGIN_DIR, 'scripts', name);
+      if (fs.existsSync(src)) { fs.copyFileSync(src, dst); fs.chmodSync(dst, 0o755); }
+    }
+  } catch { /* ignore */ }
+  let up = await probe(17951, 600);
+  if (!up) {
+    const ctl = path.join(binDir, 'aether-ctl');
+    if (fs.existsSync(ctl)) {
+      setupAllProgress = '启动 aether（17951）…';
+      await runChild('bash', [ctl, 'start'], 20000);
+    }
+    up = await setupWaitPort(17951, 12000);
+  }
+  return { ok: up, text: up ? '17951 在线' : '17951 未起（看 ' + dir + '/run/aether.log）' };
+}
+
+async function setupRunRelaySync() {
+  try {
+    const r = syncRelayProvider();
+    try { relayModelsCache.at = 0; relayPingAsync(); } catch { /* ignore */ }
+    return { ok: !!(r && r.ok), text: r && r.ok ? (r.models ? '已同步 ' + r.models + ' 个模型' : '已同步（无模型）') : String((r && r.error) || '同步失败').slice(0, 60) };
+  } catch (e) { return { ok: false, text: String((e && e.message) || e).slice(0, 60) }; }
+}
+
+function ensureCoreCredentials() {
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const file = path.join(home, '.credentials.yaml');
+    let text = '';
+    try { text = fs.readFileSync(file, 'utf8'); } catch { text = ''; }
+    const need = {};
+    if (!/^\s*EAGENT_POOL_API_KEY:/m.test(text)) need.EAGENT_POOL_API_KEY = 'local-test-key-2026';
+    if (!/^\s*EAGENT_EXIT_POOL_API_KEY:/m.test(text)) need.EAGENT_EXIT_POOL_API_KEY = 'sk-exit-' + randomUUID().replace(/-/g, '').slice(0, 16);
+    const keys = Object.keys(need);
+    if (!keys.length) return { ok: true, changed: false, added: [] };
+    const lines = text ? text.split('\n') : [];
+    const adds = keys.map((k) => '  ' + k + ': ' + need[k]);
+    const refsAt = lines.findIndex((l) => /^refs:\s*(#.*)?$/.test(l));
+    if (refsAt < 0) {
+      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      lines.push('refs:', ...adds, '');
+    } else {
+      let end = lines.length;
+      for (let i = refsAt + 1; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (!line.trim() || line.startsWith('#')) continue;
+        if (!/^\s/.test(line)) { end = i; break; }
+      }
+      let at = end;
+      while (at > refsAt + 1 && !lines[at - 1].trim()) at -= 1;
+      lines.splice(at, 0, ...adds);
+    }
+    fs.mkdirSync(home, { recursive: true });
+    if (text) { try { fs.copyFileSync(file, file + '.bak-' + Date.now()); } catch { /* ignore */ } }
+    fs.writeFileSync(file, lines.join('\n'));
+    for (const k of keys) { try { if (!process.env[k]) process.env[k] = need[k]; } catch { /* ignore */ } }
+    return { ok: true, changed: true, added: keys };
+  } catch (e) {
+    return { ok: false, changed: false, added: [], error: String((e && e.message) || e).slice(0, 80) };
+  }
+}
+
+async function setupRunProfile() {
+  const cred = ensureCoreCredentials();
+  const cp = syncCoreProviders();
+  if (!cred.ok || !cp.ok) return { ok: false, text: String(cred.error || cp.error || '配置写入失败').slice(0, 80) };
+  const bits = [];
+  if (cred.changed) bits.push('补凭据 ' + cred.added.join('、'));
+  if (cp.changed) bits.push('补 provider ' + (cp.added.join('、') || '已写'));
+  if (!bits.length) return { ok: true, text: 'provider / 凭据已就绪' };
+  return { ok: true, text: bits.join('；') + '（重启引擎生效）' };
+}
+
+async function runWarpChannelSetup(onProgress = () => {}) {
+  const say = (t) => { try { onProgress(String(t)); } catch { /* ignore */ } };
+  try {
+    say('准备组件…');
+    const bin = await ensureWarpBin({
+      onLog: (e) => { if (e && e.kind) say(e.kind === 'download' ? '下载组件…' : String(e.text || e.kind)); },
+    });
+    if (!bin.ok) {
+      const why = `组件下载失败：${(bin.errors || [])[0] || '网络不通'}`;
+      say('改用 WireGuard…');
+      await startChannelFlow({ inner: true, preError: why });
+      return;
+    }
+    let accounts = [];
+    try { accounts = listWarpAccounts(); } catch { accounts = []; }
+    if (!accounts.length) {
+      say('注册账号…');
+      let reg = null;
+      let regErr = null;
+      try {
+        reg = await registerWarpAccount({
+          onLog: (e) => { if (e && e.text) say(String(e.text)); },
+        });
+      } catch (e) { regErr = e; reg = null; }
+      if (!reg || !reg.id) {
+        const why = `注册账号失败：${(regErr && regErr.message) || '网络不通'}`;
+        say('改用 WireGuard…');
+        await startChannelFlow({ inner: true, preError: why });
+        return;
+      }
+    }
+    say('停掉上一轮…');
+    await startChannelFlow({ inner: true });
+  } catch (e) {
+    lastWarpRun = { at: Date.now(), ok: false, error: String((e && e.message) || e).slice(0, 200) };
+  }
+}
+
+async function setupRunWarp() {
+  const before = warpStatus().running.length;
+  if (before > 0) return { ok: true, text: '已有 ' + before + ' 条通道在跑' };
+  const wasRunning = warpRunning;
+  if (!wasRunning) { warpRunning = true; warpAction = '一键配置（全部）'; warpProgress = '准备组件…'; }
+  try {
+    await runWarpChannelSetup((t) => { setupAllProgress = 'WARP：' + t; if (!wasRunning) warpProgress = t; });
+  } finally {
+    if (!wasRunning) { warpRunning = false; warpAction = ''; warpProgress = ''; }
+  }
+  const after = warpStatus().running.length;
+  const ok = after > 0 || !!(lastWarpRun && lastWarpRun.ok);
+  return { ok, text: ok ? after + ' 条通道在跑' : String((lastWarpRun && lastWarpRun.error) || '通道未起来').slice(0, 60) };
+}
+
+async function setupRunExitPool() {
+  ensureExitPoolOpenAiServer();
+  try { ensureBridge(); } catch { /* ignore */ }
+  const a = await setupWaitPort(8790, 12000);
+  const b = await setupWaitPort(8788, 8000);
+  return { ok: a, text: '8790' + (a ? '✓' : '✗') + ' · 8788' + (b ? '✓' : '✗') };
+}
+
+async function runAllSetup() {
+  const results = [];
+  const step = async (label, fn) => {
+    setupAllProgress = '准备：' + label;
+    setupAllNote('开始 ' + label);
+    let r = null;
+    try { r = await fn(); } catch (e) { r = { ok: false, text: String((e && e.message) || e).slice(0, 100) }; }
+    if (!r || typeof r !== 'object') r = { ok: !!r, text: '' };
+    const item = { label, ok: !!r.ok, text: String(r.text || '') };
+    results.push(item);
+    setupAllNote((item.ok ? 'OK ' : 'FAIL ') + label + '：' + item.text);
+  };
+  await step('OpenCode 终端', setupRunOpencode);
+  await step('opencode2api（8080/8082）', setupRunOc2api);
+  await step('CLIProxyAPI（8317）', setupRunCpa);
+  await step('gembridge（8320）', setupRunGembridge);
+  await step('aether 美国出口（17951）', setupRunAether);
+  await step('EAgent provider / 凭据', setupRunProfile);
+  await step('中转站模型同步', setupRunRelaySync);
+  await step('WARP 通道（usque）', setupRunWarp);
+  await step('出口池端点 8790 / 桥接 8788', setupRunExitPool);
+  const failed = results.filter((r) => !r.ok);
+  setupAllLast = {
+    at: Date.now(),
+    ok: failed.length === 0,
+    failed: failed.map((r) => r.label),
+    lines: results,
+    short: failed.length ? '缺 ' + failed.length + ' 项' : '全部就绪',
+  };
+  setupAllNote('完成：' + setupAllLast.short + (failed.length ? '（' + failed.map((r) => r.label).join('、') + '）' : ''));
+  return setupAllLast;
+}
+
+
 /** 逐项检查「adb → 无线调试 → CDP 转发 → 桥接服务」，返回面板要显示的配置状态。 */
 async function runEagentSetupCheck() {
   const out = {
@@ -5946,10 +6475,8 @@ const RT_GROUP_TAG = { '出口 IP 池': '出口池', '通道与账号': '通道'
  *
  *   ① 上游网关（服务器）：ssh -L 把远端 opencode2api 映射到本机端口，
  *      出口 IP 是那台服务器的公网 IP —— 独立额度桶，是本插件最实用的备胎。
- *   ② 静态 socks 出口：static-exits.json 登记的外部 socks5（含 VPN Gate
- *      转出来的本地 socks、ssh -D 隧道），由 warp-egress.readStaticExits() 读。
- *
- * 三种形态 + 直连 + WARP，统一在下面拼成一份列表；探测结果落在
+ * 直连 + 服务器网关统一在下面拼成一份列表；VPN Gate / 静态 socks 不再列出。
+ * 探测结果落在
  * .warp/backup-state.json（WARP 仍用 exit-state.json）。
  */
 const BACKUP_STATE_PATH = path.join(PLUGIN_DIR, '.warp', 'backup-state.json');
@@ -6002,20 +6529,7 @@ function backupExitDescriptors() {
       sub: exitIp || baseUrl.replace(/^https?:\/\//, ''),
     });
   }
-  // ③ 静态 socks 出口（VPN Gate / ssh -D / 公共 socks）
-  //    readStaticExits() 给的是 { port, label, note }，没有 proxy 字段 ——
-  //    原来这里读 s.proxy 永远是空，于是这一栏永远是空的（VPN Gate 就是这么"消失"的）。
-  try {
-    const statics = readStaticExits();
-    for (const s of statics) {
-      const port = Number(s && s.port);
-      if (!port) continue;
-      const proxy = 'socks5://127.0.0.1:' + port;
-      const label = String((s && s.label) || '') || (':' + port);
-      rows.push({ id: 'static:' + proxy, kindType: 'static', proxy, label, sub: '出口 IP 池 · socks ' + port });
-    }
-  } catch { /* ignore */ }
-  // ④ 本机 WARP 隧道：用户明确说「warp 隧道就不用了，出口 IP 池本来就是它」，
+  // ③ 本机 WARP 隧道：用户明确说「warp 隧道就不用了，出口 IP 池本来就是它」，
   //    所以这一栏不再显示（隧道仍可被出口 IP 池使用，只是不占备用通道的位置）。
   return rows;
 }
@@ -6142,6 +6656,9 @@ let ocSelId = '';
 let ocEditId = '';
 let ocDelArmed = '';
 let ocDelArmedAt = 0;
+// EXIT_MANAGE_V1：出口 IP 池选中项的删除二次确认。
+let exitDelArmed = '';
+let exitDelArmedAt = 0;
 let ocForm = { email: '', key: '', label: '' };
 function ocResetForm() { ocForm = { email: '', key: '', label: '' }; }
 function ocAccName(acc) {
@@ -6158,6 +6675,26 @@ function ocManageData() {
     ocSelTone: acc ? 'info' : 'muted',
     ocSubmitLabel: ocEditId ? '保存修改' : '保存邮箱账号',
   };
+}
+
+/** EXIT_MANAGE_V1：出口 IP 池面板的「已选中」状态，对齐账号池面板的管理区。 */
+function exitManageData() {
+  const proxy = readPinnedProxy();
+  const list = readBridgeProxies();
+  if (!proxy || !list.includes(proxy)) {
+    return { exitSelTitle: '点上面某条出口，下面出现 换 IP / 删除 / 复制出口 / 复制 /64', exitSelTone: 'muted' };
+  }
+  const m = /^socks5:\/\/127\.0\.0\.1:(\d+)$/i.exec(proxy);
+  let title;
+  if (m) {
+    const port = Number(m[1]);
+    let seg = '';
+    try { seg = segOfPort(port) || ''; } catch { /* ignore */ }
+    title = '已选中：' + (seg ? `${seg}:${port}` : `本机 WARP 出口 :${port}`) + '（正在用）';
+  } else {
+    title = '已选中：' + (redactProxyText(proxy) || proxy) + '（正在用）';
+  }
+  return { exitSelTitle: title, exitSelTone: 'info' };
 }
 
 /* ACC_FILE_V1：账号文件导入 / 导出。
@@ -6510,13 +7047,32 @@ function applyOcPoolActive() {
  * OC_AUTO_ROTATE_SYNC_V1：网关内部换到下一把 key 时，面板「在用」跟着走。
  * 手动点选后先锁住，只认点击之后才开始的请求，避免旧日志把选择改回去。
  */
+function ocGatewayAttemptCooled(outcome) {
+  const v = String(outcome || '').trim();
+  if (v === 'timeout' || v === 'transport' || v.startsWith('timeout_') || v.startsWith('transport_')) return true;
+  const status = Number(v);
+  return status === 401 || status === 403 || status === 429 || status >= 500;
+}
+
+function ocGatewayRotatedTo(d, hitKid) {
+  if (Number(d && d.attempts) <= 1) return false;
+  const legs = String((d && d.legs) || '').trim().split(/\s+/).filter(Boolean).map((leg) => {
+    const parts = leg.split(':');
+    return { kid: parts[0] || '', outcome: parts[1] || '' };
+  });
+  if (legs.length < 2) return false;
+  const last = legs[legs.length - 1];
+  if (last.kid !== hitKid || last.outcome !== '200') return false;
+  return legs.slice(0, -1).some((leg) => leg.kid && leg.kid !== hitKid && ocGatewayAttemptCooled(leg.outcome));
+}
+
 function ocSyncTarget(pool, d, now = Date.now()) {
   if (!pool || pool.autoRotate === false) return null;
   if (Number(d && d.status) !== 200) return null;
   const kid = String((d && d.key_id) || '').trim();
   if (!kid) return null;
   const at = Date.parse((d && d.time) || '');
-  if (!at || now - at > 180000) return null;
+  if (!at || now - at > 24 * 60 * 60 * 1000) return null;
   const startedAt = at - Math.max(0, Number(d.duration_ms) || 0);
   const lockAt = Number(pool.activeLockAt) || 0;
   if (lockAt > 0 && startedAt < lockAt) return null;
@@ -6545,7 +7101,12 @@ function syncOcActiveFromGateway() {
       const pool = readOcPool();
       if (pool.autoRotate === false) return;
       const hit = ocSyncTarget(pool, d);
-      if (hit && hit.id !== pool.activeId) { pool.activeId = hit.id; writeOcPool(pool); }
+      if (hit && hit.id !== pool.activeId) {
+        pool.activeId = hit.id;
+        writeOcPool(pool);
+        // 真实额满/冷却换号后，把新账号排到网关首位，后续会话优先用它。
+        applyOcPoolActive();
+      }
       return;
     }
   } catch { /* ignore */ }
@@ -6961,6 +7522,57 @@ function ocModelItems() {
   return ocModelsCache.items;
 }
 
+/** EXIT_MODELS_1TO1_V1：出口池版「可调用模型」，和账号池 ocModelItems 同形。 */
+let exitModelsCache = { at: 0, items: [] };
+let exitModelsRefreshing = false;
+function exitPoolToken() {
+  const fromEnv = String(process.env.EAGENT_EXIT_POOL_API_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const raw = fs.readFileSync(path.join(home, '.credentials.yaml'), 'utf8');
+    const hit = raw.match(/^\s*EAGENT_EXIT_POOL_API_KEY:\s*(.+?)\s*$/m);
+    if (hit) return hit[1].replace(/^['"]|['"]$/g, '').trim();
+  } catch { /* ignore */ }
+  return '';
+}
+function exitModelItems() {
+  const now = Date.now();
+  if (now - exitModelsCache.at > 60_000 && !exitModelsRefreshing) {
+    exitModelsRefreshing = true;
+    Promise.resolve()
+      .then(async () => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        try {
+          const token = exitPoolToken();
+          const res = await fetch('http://127.0.0.1:8790/v1/models', {
+            headers: token ? { Authorization: 'Bearer ' + token } : {},
+            signal: ctrl.signal,
+          });
+          const json = await res.json().catch(() => ({}));
+          const list = Array.isArray(json && json.data) ? json.data : [];
+          const cur = String((readBridgeSite() || {}).model || '');
+          const items = list.slice(0, 24).map((m) => {
+            const id = String(m.id || '');
+            return {
+              title: id,
+              subtitle: id === cur ? '当前在用' : '点一下切到这个模型',
+              trailing: id === cur ? '在用' : '',
+              tone: id === cur ? 'good' : 'muted',
+              icon: 'robot',
+              action: { id: 'exitUseModel', args: { model: id } },
+            };
+          });
+          exitModelsCache = { at: Date.now(), items };
+        } catch { /* 出口池端点没起来就保持旧列表 */ } finally { clearTimeout(timer); }
+      })
+      .finally(() => { exitModelsRefreshing = false; });
+  }
+  return exitModelsCache.items;
+}
+
+
 function backupExitItems() {
   const st = readBackupState();
   const exitSt = readExitState() || {};
@@ -6994,13 +7606,13 @@ function backupExitItems() {
       subtitle: short + (ms ? ' · ' + ms + 'ms' : '') + (d.sub ? ' · ' + d.sub : ''),
       trailing: usable ? '可用' : short,
       tone: usable ? 'good' : (!kind ? 'muted' : (kind === 'quota' ? 'warn' : 'bad')),
-      icon: d.kindType === 'direct' ? 'globe' : d.kindType === 'site' ? 'server' : d.kindType === 'static' ? 'link' : 'bolt',
+      icon: d.kindType === 'direct' ? 'globe' : d.kindType === 'site' ? 'server' : 'bolt',
       action: { id: d.kindType === 'warp' ? 'exitRedraw' : 'probeOne', args: d.kindType === 'warp' ? { port: d.port } : { id: d.id } },
     });
   }
   const usableCount = items.filter((x) => x.tone === 'good').length;
   const siteCount = descs.filter((d) => d.kindType === 'site').length;
-  const summary = '共 ' + items.length + ' 条出口（' + siteCount + ' 台服务器、' + (items.length - siteCount - 1) + ' 条 socks/直连），'
+  const summary = '共 ' + items.length + ' 条出口（' + siteCount + ' 台服务器 + 直连），'
     + usableCount + ' 条能出字';
   return { items, summary, tone: usableCount ? 'good' : 'warn', usableCount };
 }
@@ -7016,13 +7628,6 @@ async function probeOneExit(id) {
   if (desc.kindType === 'site') {
     const site = desc.site || {};
     const r = await probeProxyModel(site, null, BACKUP_PROBE_MODEL, { timeoutMs: 20000 });
-    const out = { kind: r && r.ok ? 'usable' : ((r && r.kind) || 'network'), ms: (r && r.ms) || 0 };
-    markBackupState(id, out);
-    return out;
-  }
-  if (desc.kindType === 'static') {
-    let r = null;
-    try { r = await probeProxy(desc.proxy, { timeoutMs: 20000 }); } catch { r = null; }
     const out = { kind: r && r.ok ? 'usable' : ((r && r.kind) || 'network'), ms: (r && r.ms) || 0 };
     markBackupState(id, out);
     return out;
@@ -7043,7 +7648,6 @@ function eagentPanelView(scope, caps) {
         const models = DEFAULT_BRIDGE_MODELS;
         const modelTarget = M.modelTarget;
         const proxyItems = M.items;
-        const modelRows = M.modelRows;
         // AUTO_REG_FORM_V1：表单要显示当前设置，所以视图里读一次。
         const autoCfg = readAutoReg();
         // RUNTIME_PARAMS_V1（m13846）：运行参数分组（含当前值）。
@@ -7077,44 +7681,32 @@ function eagentPanelView(scope, caps) {
               { label: 'OpenCode', children: [
                 { type: 'tabs', items: [
                   // 子页一：出口 IP 池（原「代理池」改名，m14723）
+                  // EXIT_MANAGE_V1：功能对齐账号池面板 —— 列表 + 选中态 + 换 IP/删除/
+                  // 复制出口/复制 /64 + 测试全部出口 + 导入导出 + 模型列表。
                   { label: '出口 IP 池', children: [
-                    // POOL_CLEAN_V1（m13909）：这一页只留干净的出口列表。
-                    // 所有按钮/表单都搬到「运行参数」页去了 —— 用户原话
-                    // 「代理池那些按钮都移到这个运行参数里面，只保留干净的代理 IP」。
-                    //
-                    // POOL_ALWAYS_RENDER_V1：这两个组件**必须无条件渲染**。
-                    // 原来写的是 `...(ps.length ? [列表] : [空文案])` —— 那是视图
-                    // **构建时**求值的展开，而 eagentPanelView() 只在 registerDshGo
-                    // 里跑一次。于是出口池从 0 变成 19 条时，列表组件根本不存在，
-                    // 数据再怎么推也画不出来；反过来清空后也一直留着列表。
-                    // 现在两个都渲染，用绑定的文案说明「空 / 有」。
                     { type: 'callout', tone: { $: 'data.poolTone' }, text: { $: 'data.poolSummary' } },
-                    // COPY_TEXT_V1：复制出口池提示文字（方便汇报）。
+                    { type: 'text', tone: 'muted', text: '点某一行即设为「在用」并选为当前管理对象（再点取消）；下面出现 换 IP / 删除 / 复制出口 / 复制 /64。' },
+                    { type: 'list', items: { $: 'data.proxyItems' } },
+                    { type: 'text', tone: { $: 'data.exitSelTone' }, text: { $: 'data.exitSelTitle' } },
                     { type: 'actions', items: [
+                      { label: '换 IP / 重抽', action: 'exitEditSel', icon: 'refresh' },
+                      { label: '删除', action: 'exitDelAsk', icon: 'delete' },
+                    ] },
+                    { type: 'actions', items: [
+                      { label: '复制出口', action: 'exitCopySelProxy', icon: 'copy' },
+                      { label: '复制 /64', action: 'exitCopySelSeg', icon: 'copy' },
+                    ] },
+                    { type: 'actions', items: [
+                      { label: '测试全部出口', action: 'matrixProbe', icon: 'refresh' },
                       { label: '复制提示', action: 'copyPoolSummary', icon: 'copy' },
                     ] },
-                    // ACC_FILE_V1：WARP 账号（设备凭证）导入 / 导出。
                     { type: 'actions', items: [
                       ...((!caps || !caps.features || caps.features.includes('files')) ? [{ label: '导入 WARP 账号', action: 'warpAccImport', icon: 'file' }] : []),
                       { label: '导出 WARP 账号', action: 'warpAccExport', icon: 'download' },
                     ] },
                     { type: 'text', tone: 'muted', text: 'WARP 账号 = 本机注册的出口设备凭证。导出文件在手机 Download/DSH-Go/，含私钥，别外传。' },
-                    // PANEL_REFRESH_V1：用户要求能手动拉一把。
-                    // 面板靠 data 每 5 秒推一次，但组件结构是注册时定死的；
-                    // 有时界面停在旧状态，按这个键强制重算并刷新一次。
-                    { type: 'actions', items: [                    ] },
-                    { type: 'list', items: { $: 'data.proxyItems' } },
-                    // MODEL_INLINE_V1：模型状态不再单独占一个子页，直接跟在出口列表下面。
-                    // 点哪条出口，下面就是哪条的模型状态；跟账号池「点账号看模型」一致。
-                    { type: 'text', tone: 'muted', text: '模型状态（点上面任意一条出口切换）' },
-                    { type: 'text', tone: 'muted', text: { $: 'data.modelHeadText' } },
-                    // 后台测试进度：绑定到 data.matrixProgress，5 秒轮询自动刷新。
-                    { type: 'text', text: { $: 'data.matrixProgress' } },
-                    // MATRIX_ALWAYS_RENDER_V1：同 POOL_ALWAYS_RENDER_V1 ——
-                    // `...(modelTarget ? […])` 是构建时展开，第一屏还没测出焦点出口时
-                    // 这个列表就永远不出现，之后模型状态在后台刷好了面板也看不到。
-                    { type: 'list', items: { $: 'data.modelRows' } },
-                    { type: 'text', tone: 'muted', text: '✅ 能用　✗ 不能用　· 还没测' },
+                    { type: 'text', tone: 'muted', text: '当前出口可调用的模型（点一行即切到该模型）' },
+                    { type: 'list', items: { $: 'data.exitModels' } },
                   ] },
 
                   // —— 子页六：备用出口 ip（BACKUP_EXITS_V1）——
@@ -7129,7 +7721,7 @@ function eagentPanelView(scope, caps) {
                     ] },
                     // 无条件渲染（POOL_ALWAYS_RENDER_V1 同样的坑：条件展开是构建时求值）
                     { type: 'list', items: { $: 'data.backupItems' } },
-                    { type: 'text', tone: 'muted', text: '绿色=能连上且能出字。行尾标来源：直连 / 服务器网关 / 出口 IP 池（socks）。这页只看网络出口，与通道用哪个模型无关；探测统一用免费模型，不会动通道的模型设置。' },
+                    { type: 'text', tone: 'muted', text: '绿色=能连上且能出字。行尾标来源：直连 / 服务器网关。这页只看网络出口，与通道用哪个模型无关；探测统一用免费模型，不会动通道的模型设置。' },
                   ] },
 
                   // —— 子页：账号池（OC_POOL_V1）——
@@ -7208,7 +7800,8 @@ function eagentPanelView(scope, caps) {
                     ] },
 
                     { type: 'list', items: [
-                      { title: { $: 'data.warpSetupTitle' }, subtitle: '下组件、注册账号、起通道、验证能不能出字', trailing: { $: 'data.warpSetupTrailing' }, tone: { $: 'data.warpSetupTone' }, icon: 'play', action: { id: 'warpSetup' } },
+                      { title: { $: 'data.setupAllTitle' }, subtitle: '装齐 OpenCode 终端、opencode2api、CLIProxyAPI、gembridge、aether、WARP 并启动各端口，自动补 provider/凭据', trailing: { $: 'data.setupAllTrailing' }, tone: { $: 'data.setupAllTone' }, icon: 'play', action: { id: 'setupAll' } },
+                      { title: { $: 'data.warpSetupTitle' }, subtitle: '只配 WARP 通道：下 usque、注册账号、起两批、验证出字', trailing: { $: 'data.warpSetupTrailing' }, tone: { $: 'data.warpSetupTone' }, icon: 'play', action: { id: 'warpSetup' } },
                       { title: { $: 'data.warpStartTitle' }, subtitle: '先试 MASQUE（443），不通自动改用 WireGuard（UDP）', trailing: { $: 'data.warpStartTrailing' }, tone: { $: 'data.warpStartTone' }, icon: 'bolt', action: { id: 'warpStart' } },
                       { title: { $: 'data.warpAutoTitle' }, subtitle: '不等间隔，立刻注册一批并接出通道', trailing: { $: 'data.warpAutoTrailing' }, tone: { $: 'data.warpAutoTone' }, icon: 'refresh', action: { id: 'warpAutoNow' } },
                       { title: '关掉所有通道', subtitle: 'MASQUE 和 WireGuard 一起停，流量回到本机直连', trailing: { $: 'data.warpStopTrailing' }, tone: { $: 'data.warpStopTone' }, icon: 'remove', action: { id: 'warpStop' } },
@@ -7460,7 +8053,7 @@ function eagentPanelData(HOST, lf, scope, emit, caps) {
           // 跳过 —— 表现出来就是「日志隔几分钟才刷一次」「面板状态不动」。
           // 现在改成后台跑：有旧结果就先用旧的，检查结果回来后再触发下一轮。
           const checkFresh = lastSetupCheck && (Date.now() - lastSetupCheckAt < 15000);
-          if (warpRunning || checkFresh) {
+          if (warpRunning || setupAllRunning || checkFresh) {
             check = lastSetupCheck;
           } else {
             check = lastSetupCheck;                    // 先用上一次的，绝不等
@@ -7540,8 +8133,12 @@ function eagentPanelData(HOST, lf, scope, emit, caps) {
               return (aN || bN) ? `A${aN}·B${bN}` : '';
             })(),
             warpStartTone: warpRunning ? 'info' : ((readBatches().active && readBatches().active.ports.length) ? 'good' : 'muted'),
-            // 一键配置按钮
-            warpSetupTitle: warpRunning && warpAction === '一键配置' ? '一键配置中…' : '一键配置',
+            // SETUP_ALL_V1：全部组件一键配置 + 只配 WARP 通道的按钮
+            setupAllTitle: setupAllRunning ? '一键配置（全部组件）中…' : '一键配置（全部组件）',
+            setupAllTrailing: setupAllRunning ? (setupAllProgress || '…') : (setupAllLast ? setupAllLast.short : '装齐依赖并启动'),
+            setupAllTone: setupAllRunning ? 'info' : (setupAllLast ? (setupAllLast.ok ? 'good' : 'warn') : 'info'),
+            // 一键配置按钮（WARP 通道）
+            warpSetupTitle: warpRunning && warpAction === '一键配置' ? 'WARP 配置中…' : 'WARP 通道一键配置',
             warpSetupTrailing: warpRunning && warpAction === '一键配置' ? (warpProgress || '…') : '',
             warpSetupTone: (warpRunning && warpAction === '一键配置') ? 'info' : 'info',
             // 补账号按钮
@@ -7558,11 +8155,13 @@ function eagentPanelData(HOST, lf, scope, emit, caps) {
               const M = panelModel();
               return {
                 poolSummary: M.summary,
+                exitModels: exitModelItems(),
                 poolTone: M.summaryTone,
                 pageText: M.pageText,
                 usedText: M.usedText,
                 sweepText: M.sweepText,
                 proxyItems: M.items,
+                ...exitManageData(),
                 // BACKUP_EXITS_V1：备用出口 ip 那一页的数据（每次心跳重算，很轻）。
                 ...(() => { const bx = backupExitItems(); return { backupItems: bx.items, backupSummary: bx.summary, backupTone: bx.tone }; })(),
                 // OC_POOL_V1：账号池（额度挂在账号上，不是 IP 上）
@@ -7632,9 +8231,6 @@ function eagentPanelData(HOST, lf, scope, emit, caps) {
                     ocRotateLabel: '自动轮换：' + (pool.autoRotate === false ? '关' : '开'),
                   };
                 })(),
-                modelHeadText: M.modelHeadText,
-                modelRows: M.modelRows,
-                matrixProgress: M.matrixProgress,
               };
             })(),
             // BRIDGE_LOG_V1（m17628）：日志页的内容。只取最后 40 行 —— 面板是给人扫的，
@@ -7669,7 +8265,7 @@ function eagentPanelData(HOST, lf, scope, emit, caps) {
       const autoTick = () => {
         if (!alive) return;
         autoRegTick({
-          probeExit: (proxy) => probeProxy(proxy, { timeoutMs: 18000 }),
+          probeExit: (proxy) => probeTunnelLive(proxy, { timeoutMs: 12000 }),
         }).then((r) => {
           // REG_ONLY_V1（m19040）：自动补号只加账号，不再自己接通道 ——
           // 以前这里每 30 分钟会顺手起一批散通道，用户没点「起通道」也看见通道在跑。
@@ -7679,8 +8275,8 @@ function eagentPanelData(HOST, lf, scope, emit, caps) {
         }).catch(() => {});
       };
       run();
-      // RUNTIME_PARAMS_V1：面板刷新间隔可调（默认 5 秒）。
-      timer = setInterval(run, Math.max(1000, readRuntime().panelIntervalMs));
+      // 面板数据推送间隔内部固定读取（旧配置可能写了很小值，钳到 >=1 秒）。
+      timer = setInterval(run, Math.max(1000, Number(readRuntime().panelIntervalMs) || 5000));
       autoTimer = setInterval(autoTick, 5000);
       setTimeout(autoTick, 3000);
       return () => {
@@ -7817,6 +8413,79 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
         for (const it of bx.items) lines.push('- ' + it.title + ' · ' + (it.trailing || '') + (it.subtitle ? ' · ' + it.subtitle : ''));
         return { copy: lines.join('\n').slice(0, 8000), toast: '已复制通道清单' };
       },
+      // EXIT_MANAGE_V1：出口 IP 池面板管理动作（对齐账号池的 选中/修改/删除/复制/测试）。
+      exitEditSel: () => {
+        const proxy = readPinnedProxy();
+        const list = readBridgeProxies();
+        if (!proxy || !list.includes(proxy)) return { toast: '先点上面某条出口' };
+        const m = /^socks5:\/\/127\.0\.0\.1:(\d+)$/i.exec(proxy);
+        if (!m) return { toast: '外部导入的代理不能重抽，可以删除后重新导入' };
+        const port = Number(m[1]);
+        return {
+          pending: { label: '换新出口', timeoutMs: 45000 },
+          result: async () => {
+            try {
+              const r = await runtimeRedrawExit({
+                port,
+                probeExit: (px) => probeTunnelLive(px, { timeoutMs: 12000 }),
+                swapLimit: 10,
+                waitMs: 12000,
+              });
+              const kind = String((r && r.kind) || '');
+              return { toast: r && r.ok ? ('已换新出口 · ' + (kind || '可用')) : ('重抽未成功 · ' + (kind || '未知')), refresh: true };
+            } catch (e) {
+              return { toast: '重抽失败：' + String((e && e.message) || e).slice(0, 30) };
+            }
+          },
+        };
+      },
+      exitDelAsk: () => {
+        const proxy = readPinnedProxy();
+        const list = readBridgeProxies();
+        if (!proxy || !list.includes(proxy)) return { toast: '先点上面某条出口' };
+        const short = String(redactProxyText(proxy) || proxy).slice(0, 24);
+        if (exitDelArmed !== proxy || Date.now() - exitDelArmedAt > 15000) {
+          exitDelArmed = proxy;
+          exitDelArmedAt = Date.now();
+          return { toast: '再点一次「删除」确认删 ' + short };
+        }
+        writeBridgeProxies(list.filter((p) => p !== proxy));
+        writePinnedProxy('');
+        exitDelArmed = '';
+        try {
+          const cache = readProbeCache();
+          delete cache[proxy];
+          probeCache = cache;
+          writeProbeCache();
+        } catch { /* ignore */ }
+        const m = /^socks5:\/\/127\.0\.0\.1:(\d+)$/i.exec(proxy);
+        if (m) { void stopWarpExit(Number(m[1])).catch(() => {}); }
+        return { toast: '已删除这条出口' + (m ? '并关掉隧道' : ''), refresh: true };
+      },
+      exitCopySelProxy: () => {
+        const proxy = readPinnedProxy();
+        const list = readBridgeProxies();
+        if (!proxy || !list.includes(proxy)) return { toast: '先点上面某条出口' };
+        return { copy: String(proxy), toast: '已复制出口地址' };
+      },
+      exitCopySelSeg: () => {
+        const proxy = readPinnedProxy();
+        const list = readBridgeProxies();
+        if (!proxy || !list.includes(proxy)) return { toast: '先点上面某条出口' };
+        let seg = '';
+        const m = /^socks5:\/\/127\.0\.0\.1:(\d+)$/i.exec(proxy);
+        if (m) {
+          try { seg = segOfPort(Number(m[1])) || ''; } catch { /* ignore */ }
+        }
+        if (!seg) {
+          try {
+            const hit = (exitIps || []).find((x) => x && x.proxy === proxy);
+            if (hit && hit.seg64) seg = String(hit.seg64);
+          } catch { /* ignore */ }
+        }
+        if (!seg) return { toast: '这条还没有探到 /64' };
+        return { copy: seg, toast: '已复制 /64' };
+      },
       // 单条 WARP 出口重抽：换一条隧道 = 换一个 IPv6 /64 = 换一个额度桶。
       exitRedraw: (scope, event) => {
         const port = Number((event && event.value && event.value.port) || 0);
@@ -7827,7 +8496,7 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
             try {
               const r = await runtimeRedrawExit({
                 port,
-                probeExit: (px) => probeProxy(px, { timeoutMs: 12000 }),
+                probeExit: (px) => probeTunnelLive(px, { timeoutMs: 12000 }),
                 swapLimit: 10,
                 waitMs: 12000,
               });
@@ -7866,6 +8535,23 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
           if (!site) return { toast: '找不到 EAgent 账号池 站点' };
           site.model = model;
           fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 1));
+          return { toast: '已切到 ' + model };
+        } catch (e) {
+          return { toast: '切换失败：' + String((e && e.message) || e).slice(0, 30) };
+        }
+      },
+      // EXIT_USE_MODEL_1TO1_V1：出口池版 ocUseModel —— 只改出口池站点模型。
+      exitUseModel: (scope, event) => {
+        const model = String((event && event.value && event.value.model) || '').trim();
+        if (!model) return { toast: '没拿到模型名' };
+        try {
+          const cfgPath = path.join(PLUGIN_DIR, 'config.json');
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          const site = (cfg.sites || []).find((x) => x && x.id === 'opencode-bridge');
+          if (!site) return { toast: '找不到出口池站点' };
+          site.model = model;
+          fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 1));
+          exitModelsCache = { at: 0, items: exitModelsCache.items };
           return { toast: '已切到 ' + model };
         } catch (e) {
           return { toast: '切换失败：' + String((e && e.message) || e).slice(0, 30) };
@@ -8327,55 +9013,43 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
       // 批量补货：一次注册若干个账号并逐个验证，把能用的留下来。
       // ONE_CLICK_SETUP_V1（m13078）：换一台设备、只装了插件时，点这一行就齐了。
       // 组件 → 账号 → 出口 → 验证真能出字，全程一条龙，不需要用户懂 WARP。
+      // SETUP_ALL_V1：一键配置全部组件（面板新按钮）
+      setupAll: () => {
+        if (setupAllRunning) return { toast: '一键配置还在跑，稍等' };
+        if (warpRunning) return { toast: `「${warpAction}」还在跑，稍等` };
+        setupAllRunning = true;
+        setupAllProgress = '开始…';
+        setupAllLast = null;
+        void (async () => {
+          try {
+            await runAllSetup();
+          } catch (e) {
+            setupAllLast = { at: Date.now(), ok: false, failed: ['总流程'], lines: [], short: '失败：' + String((e && e.message) || e).slice(0, 40) };
+            setupAllNote('异常：' + String((e && e.message) || e).slice(0, 120));
+          } finally {
+            setupAllRunning = false;
+            setupAllProgress = '';
+          }
+        })();
+        return { toast: '已开始全部组件一键配置，看这一行进度', refresh: true };
+      },
+      // ONE_CLICK_SETUP_V1（m13078）：WARP 通道一键配置（只配通道）。
       warpSetup: () => {
+        if (setupAllRunning) return { toast: '全部组件一键配置在跑，稍等（WARP 也在里面）' };
         if (warpRunning) return { toast: `「${warpAction}」还在跑，稍等` };
         warpRunning = true;
         warpAction = '一键配置';
         warpProgress = '准备组件…';
-        // 故意不 await：立刻把控制权还给界面，长活交给下面的 IIFE。
-        (async () => {
+        void (async () => {
           try {
-            const bin = await ensureWarpBin({
-              onLog: (e) => { if (e && e.kind) warpProgress = e.kind === 'download' ? '下载组件…' : String(e.text || e.kind); },
-            });
-            if (!bin.ok) {
-              const why = `组件下载失败：${(bin.errors || [])[0] || '网络不通'}`;
-              warpProgress = '改用 WireGuard…';
-              await startChannelFlow({ inner: true, preError: why });
-              return;
-            }
-            let accounts = [];
-            try { accounts = listWarpAccounts(); } catch { accounts = []; }
-            if (!accounts.length) {
-              warpProgress = '注册账号…';
-              let reg = null;
-              let regErr = null;
-              try {
-                reg = await registerWarpAccount({
-                  onLog: (e) => { if (e && e.text) warpProgress = String(e.text); },
-                });
-              } catch (e) { regErr = e; reg = null; }
-              if (!reg || !reg.id) {
-                const why = `注册账号失败：${(regErr && regErr.message) || '网络不通'}`;
-                warpProgress = '改用 WireGuard…';
-                await startChannelFlow({ inner: true, preError: why });
-                return;
-              }
-            }
-            // UNIFIED_CHANNEL_FLOW_V1：一键配置和「起通道」走同一条流程：
-            // 停上一轮 → 第 1 轮抽两批 → 每条出口用模型验字 → 剔掉不出字的 → 锁平衡。
-            // 途中失败（组件/账号/隧道）统一交给 WireGuard 再试一次。
-            warpProgress = '停掉上一轮…';
-            await startChannelFlow({ inner: true });
-          } catch (e) {
-            lastWarpRun = { at: Date.now(), ok: false, error: String((e && e.message) || e).slice(0, 200) };
+            await runWarpChannelSetup((t) => { warpProgress = t; });
           } finally {
             warpRunning = false;
             warpAction = '';
             warpProgress = '';
           }
         })();
-        return { toast: '已开始一键配置，往下看「通道」那一行的进度（约 20~60 秒）', refresh: true };
+        return { toast: '已开始 WARP 通道配置，往下看这一行的进度（约 20~60 秒）', refresh: true };
       },
       warpAutoSet: (scope, event) => {
         const vals = (event && event.value && event.value.values) || {};
@@ -8419,7 +9093,7 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
           if (warpRunning || autoRegRunning()) return { toast: '正在补，稍等' };
           writeAutoReg({ lastRunAt: 0 });
           const r = await autoRegTick({
-            probeExit: (proxy) => probeProxy(proxy, { timeoutMs: 18000 }),
+            probeExit: (proxy) => probeTunnelLive(proxy, { timeoutMs: 12000 }),
           });
           if (!r.ran) {
             if (r.reason === 'disabled' || r.reason === 'off') return { toast: '自动注册关着，先打开开关' };
@@ -8626,16 +9300,8 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
           return { toast: '已取消，之后自动换出口', refresh: true };
         }
         writePinnedProxy(proxy);
-        // 选中就顺手把这 10 个模型一起测掉，用户不用再去点一次按钮（m08787）。
-        //
-        // MATRIX_URGENT_V1：原来 `if (matrixRunning) return false` 把这里拦掉了。
-        // 而后台轮转（MATRIX_ALL_EXITS_V1）几乎一直在跑，于是用户点选一条出口后
-        // **模型测试根本没启动**，模型状态页全显示「还没测」——
-        // 用户看到的就是「我选了它，结果全都不能连接」。
-        // 现在用户显式点选走 urgent 通道：排队插到最前面，正在跑的那一轮跑完就轮到它。
-        enqueueUrgentMatrix(proxy);
-        const started = true;
-        return { toast: started ? '已切到这条，正在测它的 10 个模型' : '已切到这条出口', refresh: true };
+        writePinnedProxy(proxy);
+        return { toast: '已切到这条出口', refresh: true };
       },
       // 代理池不再有翻页/测试/删除按钮（m09178）：列表一次摆 50 条靠上下滑动看，
       // 探活和自动筛选全在后台按轮跑，结果通过 data 绑定每 5 秒刷进界面。
@@ -8661,40 +9327,14 @@ function eagentPanelActions({ doConnect, dshGo, lf, HOST }) {
         return { toast: `开始测 ${String(model).replace(/-free$/, '')}` };
       },
       matrixProbe: () => {
-        if (matrixRunning) return { toast: '正在测，稍等一下' };
-        const ps = readBridgeProxies();
-        const cache = readProbeCache();
-        const livePs = ps.filter((p) => cache[p] && cache[p].ok);
-        if (!livePs.length) return { toast: '还没有能连上的出口 IP，先点「测试连接」' };
-        const models = DEFAULT_BRIDGE_MODELS.slice(0, 8);
-        const targets = livePs.slice(0, 6);
-        matrixRunning = 'run';
-        // 一条出口 × 全部模型 = 一批（内部 5 并发）；出口与出口之间再并行 2 条。
-        // 原来是逐格串行，48 格最坏要十几分钟，用户直接说「有点慢」（m08716）。
-        (async () => {
-          let done = 0;
-          let ok = 0;
-          let cursor = 0;
-          const worker = async () => {
-            for (;;) {
-              const proxy = targets[cursor++];
-              if (!proxy) return;
-              const total = targets.length * models.length;
-              await probeOneProxyMatrix(proxy, models, 0, (c) => {
-                done += 1;
-                if (c.ok) ok += 1;
-                lastMatrixRun = { at: Date.now(), done, ok, total };
-              });
-            }
-          };
-          const total = targets.length * models.length;
-          await Promise.all([worker(), worker()]);
-          lastMatrixRun = { at: Date.now(), done, ok, total };
-          matrixRunning = '';
-        })().catch(() => { matrixRunning = ''; });
-        return { toast: `开始测 ${targets.length} 条代理 × ${models.length} 个模型` };
+        if (exitModelProbe.running) {
+          return { toast: `正在测试出口 ${exitModelProbe.done}/${exitModelProbe.total}…，结果会自动刷新在出口池`, refresh: true };
+        }
+        const targets = allExitProbeTargets();
+        if (!targets.length) return { toast: '出口 IP 池里没有出口，先起通道或添加出口' };
+        probeExitPoolAll(0).catch(() => {});
+        return { toast: `已开始测试 ${targets.length} 条出口（后台跑，约 1 分钟），结果自动刷新在出口池`, refresh: true };
       },
-
   };
 }
 

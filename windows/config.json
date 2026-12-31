@@ -23,6 +23,7 @@
       "baseUrl": "http://127.0.0.1:18084/v1",
       "apiKey": "local-test-key-2026",
       "proxies": [],
+      "pinnedProxy": "",
       "recentProxies": [],
       "enabled": true,
       "keepsConversation": true,
@@ -51,6 +52,7 @@
       "baseUrl": "https://opencode.ai/inference/openai/v1",
       "apiKey": "public",
       "proxies": [],
+      "pinnedProxy": "",
       "recentProxies": [],
       "enabled": true,
       "keepsConversation": true,
@@ -81,7 +83,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": false
+      "translateToEnglish": false,
+      "pinnedProxy": ""
     },
     {
       "id": "chatgpt",
@@ -107,7 +110,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": true
+      "translateToEnglish": true,
+      "pinnedProxy": ""
     },
     {
       "id": "claude",
@@ -133,7 +137,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": true
+      "translateToEnglish": true,
+      "pinnedProxy": ""
     },
     {
       "id": "gemini",
@@ -159,7 +164,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": true
+      "translateToEnglish": true,
+      "pinnedProxy": ""
     },
     {
       "id": "kimi",
@@ -185,7 +191,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": false
+      "translateToEnglish": false,
+      "pinnedProxy": ""
     },
     {
       "id": "grok",
@@ -211,7 +218,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": true
+      "translateToEnglish": true,
+      "pinnedProxy": ""
     },
     {
       "id": "glm",
@@ -237,7 +245,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": false
+      "translateToEnglish": false,
+      "pinnedProxy": ""
     },
     {
       "id": "doubao",
@@ -263,7 +272,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": false
+      "translateToEnglish": false,
+      "pinnedProxy": ""
     },
     {
       "id": "tbox",
@@ -289,7 +299,8 @@
       "enabled": true,
       "keepsConversation": false,
       "visibleInSelector": true,
-      "translateToEnglish": false
+      "translateToEnglish": false,
+      "pinnedProxy": ""
     },
     {
       "id": "opencode",
@@ -315,7 +326,8 @@
       "enabled": true,
       "keepsConversation": true,
       "visibleInSelector": true,
-      "translateToEnglish": false
+      "translateToEnglish": false,
+      "pinnedProxy": ""
     }
   ],
   "activeSite": "doubao",
