@@ -595,7 +595,7 @@ export class OpenCodeAdapter {
    * 跑一次 opencode，边读边把文本增量 yield 出去（用户马上能看到字），
    * 结束时 return { text, sessionId, failure, stderr, code, aborted, tokens }。
    */
-  async *runStream(model, prompt, { signal, tools = [], native = false, sessionId = '' } = {}) {
+  async *runStream(model, prompt, { signal, tools = [], native = false, sessionId = '', egress = '' } = {}) {
     let text = '';
     let seenSession = '';
     let stderr = '';
@@ -689,7 +689,8 @@ export class OpenCodeAdapter {
 
     // 首次给全量上下文建立会话；后续用 -s 续接同一个 opencode 会话，只送新增消息。
     const childEnv = { ...process.env };
-    if (this.directEgress) {
+    const directOnly = egress ? egress === 'direct' : this.directEgress;
+    if (directOnly) {
       for (const k of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NODE_USE_ENV_PROXY']) delete childEnv[k];
     }
     if (nativeRuntime) {
@@ -891,6 +892,9 @@ export class OpenCodeAdapter {
     // 仅在同为内置 opencode 匿名通道的模型之间轮换，不碰账号池的 API Key。
     const anonymousFallbacks = this.models.filter((m) => /^opencode\//.test(m) && m !== model);
     let anonymousFallbackIndex = 0;
+    const defaultEgress = this.directEgress ? 'direct' : 'proxy';
+    let egress = defaultEgress;
+    let triedAltEgress = false;
     if (options.signal?.aborted) { yield finishStop(); return; }
 
     const isAux = options.purpose !== undefined && options.purpose !== null && options.purpose !== '';
@@ -977,7 +981,7 @@ export class OpenCodeAdapter {
     let attempt = 0;
     for (;;) {
       attempt += 1;
-      const iterator = this.runStream(model, prompt, { signal: options.signal, tools, native, sessionId: previousSessionId });
+      const iterator = this.runStream(model, prompt, { signal: options.signal, tools, native, sessionId: previousSessionId, egress });
       for (;;) {
         const step = await iterator.next();
         if (step.done) { result = step.value; break; }
@@ -1019,12 +1023,24 @@ export class OpenCodeAdapter {
       if (result && String(result.text || '').trim()) break;
       if (result?.failure && !streamed.trim() && !reasoning.trim()
         && /free usage limit|quota|429|免费额度/i.test(String(result.failure))) {
+        // 免费额度按出口 IP 分桶：先换另一条出口（直连 ↔ 本机代理）重试同一模型，
+        // 两条出口都受限才切换到下一个免费模型。
+        if (!triedAltEgress) {
+          const alt = egress === 'direct' ? 'proxy' : 'direct';
+          egress = alt;
+          triedAltEgress = true;
+          resetOutput();
+          this.log?.warn?.(`opencode 出口额度受限，换出口重试（${alt === 'direct' ? '直连' : '本机代理'}）：${model}`);
+          continue;
+        }
         const next = anonymousFallbacks[anonymousFallbackIndex++];
         if (next) {
           const previous = model;
           model = next;
           this.log?.warn?.(`opencode 匿名额度受限，切换免费模型 ${previous} → ${model}`);
           resetOutput();
+          egress = defaultEgress;
+          triedAltEgress = false;
           continue;
         }
         break;
