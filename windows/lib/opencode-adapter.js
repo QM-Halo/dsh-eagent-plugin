@@ -35,6 +35,11 @@ const CAPABILITIES = {
   context: { contextWindow: 1000000 },
   defaultMaxTokens: 8192,
 };
+// DEEPSEEK_CONTEXT_WINDOW_V1：DeepSeek 模型统一按 1.05M 上报，其余模型保持 1M。
+const DEEPSEEK_CONTEXT_WINDOW = 1050000;
+function contextWindowForModel(id) {
+  return /deepseek/i.test(String(id || '')) ? DEEPSEEK_CONTEXT_WINDOW : 1000000;
+}
 
 const DEFAULT_PROMPT_CHARS = 160000;
 const MAX_TOOLS_LISTED = 160;
@@ -532,6 +537,7 @@ export class OpenCodeAdapter {
       name: `${prettyModel(id)} · OpenCode`,
       description: `本机 opencode 终端（工作目录 ${this.workspace}），工具由 DSH 执行`,
       ...CAPABILITIES,
+      context: { contextWindow: contextWindowForModel(id) },
     }));
   }
 
@@ -543,6 +549,7 @@ export class OpenCodeAdapter {
       name: `${prettyModel(id)} · OpenCode`,
       description: `本机 opencode 终端（工作目录 ${this.workspace}）`,
       ...CAPABILITIES,
+      context: { contextWindow: contextWindowForModel(id) },
     };
   }
 

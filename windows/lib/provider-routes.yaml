@@ -82,7 +82,7 @@
             compat:
               supportsDeveloperRole: false
           - id: deepseek-v4-pro
-            contextWindow: 1000000
+            contextWindow: 1050000
             maxTokens: 384000
             input:
               - text
@@ -93,7 +93,7 @@
             compat:
               supportsDeveloperRole: false
           - id: deepseek-v4.1-flash
-            contextWindow: 1000000
+            contextWindow: 1050000
             maxTokens: 384000
             input:
               - text
@@ -104,7 +104,7 @@
             compat:
               supportsDeveloperRole: false
           - id: deepseek-v4.1-flash-free
-            contextWindow: 1048576
+            contextWindow: 1050000
             maxTokens: 32000
             input:
               - text
@@ -115,7 +115,7 @@
             compat:
               supportsDeveloperRole: false
           - id: deepseek-v4.1-flash-ultra-fast
-            contextWindow: 1000000
+            contextWindow: 1050000
             maxTokens: 384000
             input:
               - text
@@ -484,7 +484,7 @@
         apiKeyEnv: EAGENT_EXIT_POOL_API_KEY
         models:
           - id: deepseek-v4.1-flash-free
-            contextWindow: 1048576
+            contextWindow: 1050000
             maxTokens: 32000
             input:
               - text

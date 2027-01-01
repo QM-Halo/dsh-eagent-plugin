@@ -147,6 +147,17 @@ const CAPABILITIES = {
   context: { contextWindow: CONTEXT_WINDOW },
   defaultMaxTokens: DEFAULT_MAX_TOKENS,
 };
+// DEEPSEEK_CONTEXT_WINDOW_V1：EAgent 里的所有 DeepSeek 模型统一按 1.05M 上报。
+const DEEPSEEK_CONTEXT_WINDOW = 1050000;
+const MODEL_CONTEXT_WINDOWS = { 'deepseek-v4.1-flash-free': 1050000 };
+function contextWindowFor(model) {
+  const id = String(model || '');
+  if (/deepseek/i.test(id)) return DEEPSEEK_CONTEXT_WINDOW;
+  return MODEL_CONTEXT_WINDOWS[id] || CONTEXT_WINDOW;
+}
+function capabilitiesFor(model) {
+  return { ...CAPABILITIES, context: { contextWindow: contextWindowFor(model) } };
+}
 
 // 出口 IP 池的模型都支持思考强度，但此前 resolveModel 只返回 CAPABILITIES，
 // DSH 客户端拿不到 reasoning 元数据，模型选择器里就没有强度可选。
@@ -3303,7 +3314,7 @@ export class BridgeLlmAdapter extends EAgentLlmAdapter {
       id: m,
       name: short(m),
       description: BRIDGE_DESC,
-      ...CAPABILITIES,
+      ...capabilitiesFor(m),
       reasoning: BRIDGE_REASONING,
     }));
   }
@@ -3315,7 +3326,7 @@ export class BridgeLlmAdapter extends EAgentLlmAdapter {
       id,
       name: id.replace(/-free$/, ''),
       description: BRIDGE_DESC,
-      ...CAPABILITIES,
+      ...capabilitiesFor(id),
       reasoning: BRIDGE_REASONING,
     };
   }
@@ -3383,7 +3394,7 @@ export class PoolLlmAdapter extends BridgeLlmAdapter {
         id: String(m.id),
         name: String(m.name || m.id),
         description: POOL_MODEL_DESC,
-        ...CAPABILITIES,
+        ...capabilitiesFor(String(m.id)),
         reasoning: BRIDGE_REASONING,
       }));
     } catch {

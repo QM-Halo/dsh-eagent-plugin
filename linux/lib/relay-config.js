@@ -622,7 +622,7 @@ function relayRouteBlock(models, gw) {
   l.push('        models:');
   for (const id of models) {
     l.push(`          - id: ${yamlStr(id)}`);
-    l.push('            contextWindow: 1048576');
+    l.push('            contextWindow: ' + (/deepseek/i.test(id) ? 1050000 : 1048576));
     l.push('            maxTokens: 65536');
     l.push('            input:');
     l.push('              - text');

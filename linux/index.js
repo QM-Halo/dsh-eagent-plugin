@@ -94,11 +94,13 @@ const MODEL_DESC = '经原 EAgent 桥接连接设置中选择的网页，保留�
 // shadowed content (1535 >= 1535)」。取 400000：切换时多数情况无需压缩，从根上
 // 避开「压缩失败」，又远小于 1000000，不会「永不压缩」而复弹网页。
 const CONTEXT_WINDOW = 131072;
+// DEEPSEEK_CONTEXT_WINDOW_V1：EAgent 里的所有 DeepSeek 模型统一按 1.05M 上报。
+const DEEPSEEK_CONTEXT_WINDOW = 1050000;
 // 按模型真实窗口上报给 DSH：之前所有账号池/出口池模型统一报 1000000，
 // 导致 DSH 按 80 万 token 的阈值才压缩，而真实上游在 ~30 万 token 就 400。
 // 数值取自网关模型目录（limit.context），未知模型回退到 131072。
 const MODEL_CONTEXT_WINDOWS = {
-  'deepseek-v4.1-flash-free': 300000,
+  'deepseek-v4.1-flash-free': 1050000,
   'mimo-v2.6-flash-free': 200000,
   'big-pickle': 200000,
   'flint-40b-free': 262144,
@@ -112,7 +114,9 @@ const MODEL_CONTEXT_WINDOWS = {
   'tinsel-alpha-free': 1048576,
 };
 function contextWindowFor(model) {
-  return MODEL_CONTEXT_WINDOWS[String(model || '')] || CONTEXT_WINDOW;
+  const id = String(model || '');
+  if (/deepseek/i.test(id)) return DEEPSEEK_CONTEXT_WINDOW;
+  return MODEL_CONTEXT_WINDOWS[id] || CONTEXT_WINDOW;
 }
 function capabilitiesFor(model) {
   return { ...CAPABILITIES, context: { contextWindow: contextWindowFor(model) } };
