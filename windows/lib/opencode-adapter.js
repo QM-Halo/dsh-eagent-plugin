@@ -890,8 +890,6 @@ export class OpenCodeAdapter {
     const finishStop = () => ({ type: 'finish', reason: { kind: 'stop' } });
     let model = options.model?.id || this.models[0];
     // 仅在同为内置 opencode 匿名通道的模型之间轮换，不碰账号池的 API Key。
-    const anonymousFallbacks = this.models.filter((m) => /^opencode\//.test(m) && m !== model);
-    let anonymousFallbackIndex = 0;
     const defaultEgress = this.directEgress ? 'direct' : 'proxy';
     let egress = defaultEgress;
     let triedAltEgress = false;
@@ -1023,24 +1021,14 @@ export class OpenCodeAdapter {
       if (result && String(result.text || '').trim()) break;
       if (result?.failure && !streamed.trim() && !reasoning.trim()
         && /free usage limit|quota|429|免费额度/i.test(String(result.failure))) {
-        // 免费额度按出口 IP 分桶：先换另一条出口（直连 ↔ 本机代理）重试同一模型，
-        // 两条出口都受限才切换到下一个免费模型。
+        // 免费额度按出口 IP 分桶：只换另一条出口（直连 ↔ 本机代理）重试同一模型；
+        // 两条出口都受限就直接报错，不自动切换模型。
         if (!triedAltEgress) {
           const alt = egress === 'direct' ? 'proxy' : 'direct';
           egress = alt;
           triedAltEgress = true;
           resetOutput();
           this.log?.warn?.(`opencode 出口额度受限，换出口重试（${alt === 'direct' ? '直连' : '本机代理'}）：${model}`);
-          continue;
-        }
-        const next = anonymousFallbacks[anonymousFallbackIndex++];
-        if (next) {
-          const previous = model;
-          model = next;
-          this.log?.warn?.(`opencode 匿名额度受限，切换免费模型 ${previous} → ${model}`);
-          resetOutput();
-          egress = defaultEgress;
-          triedAltEgress = false;
           continue;
         }
         break;
